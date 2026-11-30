@@ -252,10 +252,21 @@ jobs:
           cd /usr/src
           # CONFTEST_BSD_KMODPATHS is conftest.sh's documented override for
           # `sysctl kern.module_path`, which can't work on this Linux host (#384).
+          # nvidia-drm's Makefile adds -I${BSDSRCTOP}/sys (and linuxkpi/ck under
+          # it) ahead of SYSDIR, with BSDSRCTOP ?= /usr/src: the container's
+          # FreeBSD tree. That baked FreeBSD's __FreeBSD_version (1501000) into
+          # MODULE_DEPEND(kernel) and the loader refused NVIDIAGraphics595 at boot.
+          # Point BSDSRCTOP's sys at the kernel SDK. The SDK has no userland
+          # include/, and nvtypes.h needs <inttypes.h> from it, so that stays the
+          # container's /usr/src/include; -I${BSDSRCTOP}/sys comes first, so its
+          # <sys/*.h> still resolve from the kernel SDK.
+          mkdir -p /tmp/nv-bsdsrctop
+          ln -sfn "${KERNEL_SDK}/sys" /tmp/nv-bsdsrctop/sys
+          ln -sfn /usr/src/include /tmp/nv-bsdsrctop/include
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=amd64 TARGET_ARCH=amd64 KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="env CONFTEST_BSD_KMODPATHS=/tmp/drm-ko make -C ${WRKSRC}/src/nvidia-drm -j${NPROC} SYSDIR=${KERNEL_SDK}/sys DRMKMODDIR=/tmp/drm-kmod/"
+            buildenv BUILDENV_SHELL="env CONFTEST_BSD_KMODPATHS=/tmp/drm-ko make -C ${WRKSRC}/src/nvidia-drm -j${NPROC} SYSDIR=${KERNEL_SDK}/sys BSDSRCTOP=/tmp/nv-bsdsrctop DRMKMODDIR=/tmp/drm-kmod/"
 
       - name: Collect + gate the NVIDIA .ko output
         run: |
@@ -269,6 +280,10 @@ jobs:
             test -f "/tmp/nv-ko/${ko}.ko" || { echo "FAIL: required ${ko}.ko not built" >&2; exit 1; }
             echo "  OK ${ko}.ko"
           done
+          # Every .ko must depend on the kernel SDK's __FreeBSD_version, or the
+          # loader refuses it ("depends on kernel - not available or version mismatch").
+          python3 nbkm-tools/tools/check-kernel-depend.py "${KERNEL_SDK}/sys/sys/param.h" \
+            /tmp/nv-ko/nvidia.ko /tmp/nv-ko/nvidia-modeset.ko /tmp/nv-ko/nvidia-drm.ko
 
       # Wrap the three .ko's into the chained NVIDIAGraphics595 kext (#385): one
       # kext per .ko, OSBundleLibraries-chained like IntelGraphics->IOGraphics.
