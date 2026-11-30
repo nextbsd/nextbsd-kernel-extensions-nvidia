@@ -256,10 +256,13 @@ jobs:
           # it) ahead of SYSDIR, with BSDSRCTOP ?= /usr/src: the container's
           # FreeBSD tree. That baked FreeBSD's __FreeBSD_version (1501000) into
           # MODULE_DEPEND(kernel) and the loader refused NVIDIAGraphics595 at boot.
-          # Point BSDSRCTOP at the kernel SDK; ${BSDSRCTOP}/include is userland
-          # and unused by kernel code, so it is an empty dir (-Wmissing-include-dirs).
-          mkdir -p /tmp/nv-bsdsrctop/include
+          # Point BSDSRCTOP's sys at the kernel SDK. The SDK has no userland
+          # include/, and nvtypes.h needs <inttypes.h> from it, so that stays the
+          # container's /usr/src/include; -I${BSDSRCTOP}/sys comes first, so its
+          # <sys/*.h> still resolve from the kernel SDK.
+          mkdir -p /tmp/nv-bsdsrctop
           ln -sfn "${KERNEL_SDK}/sys" /tmp/nv-bsdsrctop/sys
+          ln -sfn /usr/src/include /tmp/nv-bsdsrctop/include
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=amd64 TARGET_ARCH=amd64 KERNCONF=NEXTBSD \
