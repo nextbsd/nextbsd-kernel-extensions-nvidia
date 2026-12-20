@@ -34,6 +34,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The release this build publishes, and takes the other repositories' builds
+  # from: `continuous` on main, `beta-build` on the beta branch
+  # (nextbsd/nextbsd#796). The file is the same on both branches.
+  BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
+
 jobs:
   # Prove gen-nvidia-personalities.sh against fixtures (moved with the NVIDIA
   # tools from nextbsd-kernel-extensions-graphics, nextbsd/nextbsd#548): the 595 match set
@@ -61,7 +67,7 @@ jobs:
     name: nvidia build (nvidia/nvidia-modeset/nvidia-drm, amd64)
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/nextbsd/nextbsd-toolchain:amd64-${{ (github.event.client_payload.fbsd_sha || inputs.fbsd_sha) && format('fbsd-{0}', github.event.client_payload.fbsd_sha || inputs.fbsd_sha) || 'latest' }}
+      image: ghcr.io/nextbsd/nextbsd-toolchain:amd64-${{ (github.event.client_payload.fbsd_sha || inputs.fbsd_sha) && format('fbsd-{0}', github.event.client_payload.fbsd_sha || inputs.fbsd_sha) || (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'latest' }}
     env:
       NVIDIA_DISTVERSION: "595.84"
       GRAPHICS_REPO: nextbsd/nextbsd-kernel-extensions-graphics
@@ -105,9 +111,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          GCOMMIT=$(gh release view continuous --repo "$GRAPHICS_REPO" --json targetCommitish --jq .targetCommitish)
+          GCOMMIT=$(gh release view "$BUILD_RELEASE" --repo "$GRAPHICS_REPO" --json targetCommitish --jq .targetCommitish)
           [ -n "$GCOMMIT" ] || { echo "FAIL: no continuous release on $GRAPHICS_REPO" >&2; exit 1; }
-          gh release download continuous --repo "$GRAPHICS_REPO" \
+          gh release download "$BUILD_RELEASE" --repo "$GRAPHICS_REPO" \
             --pattern 'graphics-kexts-amd64.tar.gz' --output /tmp/graphics-kexts.tar.gz --clobber
           REF=$(gh api "repos/$GRAPHICS_REPO/contents/.github/workflows/build.yml?ref=$GCOMMIT" --jq .content \
                 | base64 -d | sed -n 's/^  DRM_KMOD_REF: *\([^ #]*\).*/\1/p' | head -1)
@@ -432,11 +438,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: publish continuous
+    name: publish
     needs: nvidia-build
     # Never on pull requests: only main pushes and manual runs on main refresh
     # `continuous`.
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/beta' && github.event_name == 'workflow_dispatch'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -472,11 +478,11 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # Stable asset name, so each publish overwrites in place.
-      - name: Publish to continuous release
+      - name: Publish to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: continuous
-          name: Continuous NVIDIA kexts build (amd64)
+          tag_name: ${{ env.BUILD_RELEASE }}
+          name: ${{ env.BUILD_RELEASE == 'beta-build' && 'Beta' || 'Continuous' }} NVIDIA kexts build (amd64)
           body: |
             Rolling NVIDIA kext build, refreshed on every successful `main` build, on chain
             runs (graphics-updated from nextbsd-kernel-extensions-graphics) and on manual runs.
