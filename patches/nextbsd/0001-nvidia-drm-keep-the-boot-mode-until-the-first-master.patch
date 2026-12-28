@@ -26,7 +26,7 @@ NVIDIA's own takeover blank at load (NVKMS allocating the core channel, inside
 the prebuilt nv-modeset-kernel.o) is not reachable from here.
 
 diff --git a/src/nvidia-drm/nvidia-drm-crtc.c b/src/nvidia-drm/nvidia-drm-crtc.c
-index 8a6d3cd..8fd8221 100644
+index 8a6d3cd..6a0c911 100644
 --- a/src/nvidia-drm/nvidia-drm-crtc.c
 +++ b/src/nvidia-drm/nvidia-drm-crtc.c
 @@ -2461,7 +2461,30 @@ static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
@@ -61,7 +61,7 @@ index 8a6d3cd..8fd8221 100644
          drm_mode_to_nvkms_display_mode(&crtc_state->mode,
                                         &req_config->modeSetConfig.mode);
          req_config->flags.modeChanged = NV_TRUE;
-@@ -3177,4 +3200,243 @@ int nv_drm_get_crtc_crc32_ioctl(struct drm_device *dev,
+@@ -3177,4 +3200,245 @@ int nv_drm_get_crtc_crc32_ioctl(struct drm_device *dev,
      return 0;
  }
  
@@ -93,6 +93,8 @@ index 8a6d3cd..8fd8221 100644
 + * boot display), the console is graphical, and exactly one connector is
 + * connected and lists a non-interlaced mode of the console's size.
 + */
++
++#include <drm/drm_atomic_uapi.h>   /* drm_atomic_set_mode_for_crtc() */
 +
 +/* drm.ko (drm-kmod patch 0013, nextbsd-kernel-extensions-graphics). */
 +extern bool drm_client_boot_console_mode(unsigned int *width,
