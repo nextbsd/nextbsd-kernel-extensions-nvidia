@@ -1,0 +1,749 @@
+nvkms: take over the firmware's display in place on the first modeset
+
+NextBSD (E93, nextbsd/nextbsd#1071). Applied after 0001 to NVIDIA's open
+NVKMS source (open-gpu-kernel-modules at the driver's tag).
+
+The first modeset after the GOP handed over the display shut every lit head
+down and relit it, even when it asked for exactly the signal the GOP was
+sending. The sink then shows black for about a second while it re-locks;
+on the ROG Strix G16 that was the last black gap between the boot splash and
+the desktop.
+
+At core channel allocation, read back the head timings, output resource,
+SOR control, window owners and window usage bounds the firmware left in the
+display engine. On the first modeset, a head that drives the same connector
+with the same raster, pixel clock, sync polarities, pixel depth and TMDS
+protocol is taken over in place:
+
+- no detach and no timing, output resource or OR attach writes;
+- HEAD_SET_DISPLAY_ID is still written: the GOP leaves it unset, and
+  without it RM never finishes the UPDATE's supervisor sequence;
+- windows keep the firmware's owners: a window can't change owner while
+  its head is lit (error code 37), and assigning the windows the GOP left
+  unowned in the same UPDATE is rejected too (error code 27). Each of
+  those gets its head in the UPDATE that next lights that head;
+- the head's windows don't get a TMO LUT usage bound the firmware didn't
+  allow (error code 27), and an unowned window of the head keeps the
+  firmware's usage bounds, until the head goes dark;
+- until then, NVKMS prefers the firmware's head for its connector.
+
+The rest of the head state (usage bounds, LUTs, dithering, windows, the
+first flip) goes in the same UPDATE as before. DisplayPort, DSC, FRL,
+YUV 4:2:0 and multi-head configurations keep the full modeset.
+
+diff --git a/src/nvidia-modeset/include/nvkms-evo3.h b/src/nvidia-modeset/include/nvkms-evo3.h
+index 18eba90..18cf13f 100644
+--- a/src/nvidia-modeset/include/nvkms-evo3.h
++++ b/src/nvidia-modeset/include/nvkms-evo3.h
+@@ -208,6 +208,16 @@ void nvEvoInitDefaultLutC5(NVDevEvoPtr pDevEvo);
+ void nvEvoInitWindowMappingC5(const NVDispEvoRec *pDispEvo,
+                                    NVEvoModesetUpdateState *pModesetUpdateState);
+ 
++void nvEvoReadFirmwareBootStateC5(NVDevEvoPtr pDevEvo);
++void nvEvoAssignWindowOwnerC5(const NVDispEvoRec *pDispEvo,
++                              const NvU32 win, const NvU32 head,
++                              NVEvoModesetUpdateState *pModesetUpdateState);
++NvBool nvEvoFirmwareHeadMatchesC5(const NVDispEvoRec *pDispEvo,
++                                  const NvU32 head,
++                                  const NVConnectorEvoRec *pConnectorEvo,
++                                  const NVHwModeTimingsEvo *pTimings,
++                                  const enum nvKmsPixelDepth pixelDepth);
++
+ NvBool nvEvoIsChannelIdleC3(NVDevEvoPtr pDevEvo,
+                                  NVEvoChannelPtr pChan,
+                                  NvU32 sd,
+diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
+index 83996b5..468e0cf 100644
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -2006,6 +2006,45 @@ typedef struct _NVDispEvoRec {
+     NVListRec         dpyList;
+ 
+     NVDpyIdList       bootDisplays;
++
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): the display the firmware (GOP)
++     * left lit, read back from the core channel's state at allocation, so
++     * that the first modeset can take a head over in place when it asks for
++     * the same signal, instead of shutting it down and relighting it (which
++     * blanks the sink for about a second while it re-locks).
++     */
++    struct {
++        NvBool valid;
++        NvU32 headsMask;      /* heads the firmware left lit */
++        NvU32 adoptHeadsMask; /* heads the current modeset takes over */
++        NvU32 rasterSize[NVKMS_MAX_HEADS_PER_DISP];
++        NvU32 rasterSyncEnd[NVKMS_MAX_HEADS_PER_DISP];
++        NvU32 rasterBlankEnd[NVKMS_MAX_HEADS_PER_DISP];
++        NvU32 rasterBlankStart[NVKMS_MAX_HEADS_PER_DISP];
++        NvU32 pixelClockHz[NVKMS_MAX_HEADS_PER_DISP];
++        NvU32 controlOutputResource[NVKMS_MAX_HEADS_PER_DISP];
++        NvU32 sorControl[NVKMS_MAX_HEADS_PER_DISP * 2];
++        NvU8  windowOwner[NVKMS_MAX_WINDOWS_PER_DISP];
++        NvU32 windowUsageBounds[NVKMS_MAX_WINDOWS_PER_DISP];
++        /*
++         * Windows of a taken-over head whose usage bounds can't be raised
++         * while the head stays lit (the firmware didn't allow a TMO LUT).
++         */
++        NvU32 noTmoWindowsMask;
++        /*
++         * Windows of a taken-over head that the firmware left without an
++         * owner: they keep the firmware's usage bounds.
++         */
++        NvU32 fwBoundsWindowsMask;
++        /*
++         * Windows the firmware left without an owner. The takeover modeset
++         * can't assign them (NVDisplay error code 27), so each gets its head
++         * in the UPDATE that next lights that head.
++         */
++        NvU32 unassignedWindowsMask;
++    } fwBoot;
++
+     NVDpyIdList       validDisplays;
+     NVDpyIdList       connectedDisplays;
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-evo.c b/src/nvidia-modeset/src/nvkms-evo.c
+index 9c14aad..f3c2448 100644
+--- a/src/nvidia-modeset/src/nvkms-evo.c
++++ b/src/nvidia-modeset/src/nvkms-evo.c
+@@ -39,6 +39,7 @@
+ #include "nvkms-flip.h"
+ #include "nvkms-hw-flip.h"
+ #include "nvkms-dma.h"
++#include "nvkms-evo3.h"
+ #include "nvkms-framelock.h"
+ #include "nvkms-utils.h"
+ #include "nvkms-lut.h"
+@@ -5398,6 +5399,9 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
+         nvRmRegisterBacklight(pDispEvo);
+     }
+ 
++    /* NextBSD (E93): see NVDispEvoRec::fwBoot. */
++    nvEvoReadFirmwareBootStateC5(pDevEvo);
++
+     // Allow GC6 if no heads are active.
+     if (nvAllHeadsInactive(pDevEvo)) {
+         if (!nvRmSetGc6Allowed(pDevEvo, TRUE)) {
+diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-evo3.c
+index 13c5b1f..6c3feb4 100644
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -57,6 +57,7 @@
+ #include <class/clc673.h> // NVC673_DISP_CAPABILITIES
+ #include <class/clc67d.h> // NVC67D_CORE_CHANNEL_DMA
+ #include <class/clc67e.h> // NVC67E_WINDOW_CHANNEL_DMA
++#include <class/clc77d.h> // NVC77D_CORE_CHANNEL_DMA
+ 
+ #include <ctrl/ctrlc370/ctrlc370chnc.h>
+ #include <ctrl/ctrlc370/ctrlc370rg.h>
+@@ -1235,6 +1236,65 @@ static NvU32 GetWindowOwnerHead(const NVDevEvoRec *pDevEvo, const NvU32 win)
+     return pDevEvo->headForWindow[win];
+ }
+ 
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1071): a window can't change owner while its
++ * head is lit (NVDisplay error code 37), so a window of a head that the
++ * modeset takes over from the firmware keeps the firmware's owner. With the
++ * GOP that is head n for window 2n and no head for every other window.
++ * Windows the firmware left without an owner stay so in the takeover UPDATE
++ * too: assigning them there, even to dark heads, is rejected (error code
++ * 27). Each one gets its head in the UPDATE that next lights that head (see
++ * ApplyProposedModeSetHwStateOneDisp()).
++ */
++static NvU32 AdoptWindowOwnerHead(const NVDevEvoRec *pDevEvo, const NvU32 win,
++                                  const NvU32 head)
++{
++    const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
++    NvU32 fwOwner;
++
++    if (pDispEvo == NULL || pDispEvo->fwBoot.adoptHeadsMask == 0 ||
++        win >= NVKMS_MAX_WINDOWS_PER_DISP) {
++        return head;
++    }
++
++    fwOwner = pDispEvo->fwBoot.windowOwner[win];
++    if (fwOwner == head) {
++        return head;
++    }
++    if (fwOwner == NVC37D_WINDOW_SET_CONTROL_OWNER_NONE) {
++        return fwOwner;
++    }
++    if (((head < NVKMS_MAX_HEADS_PER_DISP) &&
++         (pDispEvo->fwBoot.adoptHeadsMask & NVBIT(head))) ||
++        ((fwOwner < NVKMS_MAX_HEADS_PER_DISP) &&
++         (pDispEvo->fwBoot.adoptHeadsMask & NVBIT(fwOwner)))) {
++        return fwOwner;
++    }
++    return head;
++}
++
++/*
++ * NextBSD (E93): the window usage bounds of a taken-over head can't allow a
++ * TMO LUT the firmware didn't allow while the head stays lit (NVDisplay
++ * error code 27), and a window of that head that the firmware left without
++ * an owner keeps the firmware's usage bounds, until the head goes dark.
++ */
++static NvU32 AdoptWindowUsageBounds(const NVDevEvoRec *pDevEvo, const NvU32 win,
++                                    NvU32 bounds)
++{
++    const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
++
++    if (pDispEvo != NULL && win < 32 &&
++        (pDispEvo->fwBoot.fwBoundsWindowsMask & NVBIT(win))) {
++        return pDispEvo->fwBoot.windowUsageBounds[win];
++    }
++    if (pDispEvo != NULL && win < 32 &&
++        (pDispEvo->fwBoot.noTmoWindowsMask & NVBIT(win))) {
++        bounds &= ~DRF_SHIFTMASK(NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS_TMO_LUT_ALLOWED);
++    }
++    return bounds;
++}
++
+ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+                                   NVEvoModesetUpdateState *pModesetUpdateState)
+ {
+@@ -1248,9 +1308,20 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+ 
+     /* Bind each window to a head.  On GV100, there is a fixed mapping. */
+     for (win = 0; win < pDevEvo->numWindows; win++) {
+-        NvU32 head = GetWindowOwnerHead(pDevEvo, win);
++        const NvU32 nvkmsHead = GetWindowOwnerHead(pDevEvo, win);
++        NvU32 head = AdoptWindowOwnerHead(pDevEvo, win, nvkmsHead);
+         nvDmaSetStartEvoMethod(pChannel, NVC37D_WINDOW_SET_CONTROL(win), 1);
+         nvDmaSetEvoMethodData(pChannel, DRF_NUM(C37D, _WINDOW_SET_CONTROL, _OWNER, head));
++
++        if (head != nvkmsHead &&
++            head == NVC37D_WINDOW_SET_CONTROL_OWNER_NONE) {
++            /* No head: its updates never latch, so don't interlock with it. */
++            nvDisableCoreInterlockUpdateState(pDevEvo, updateState,
++                                              pDevEvo->window[win]);
++            if (win < 32) {
++                pDevEvo->pDispEvo[0]->fwBoot.unassignedWindowsMask |= NVBIT(win);
++            }
++        }
+     }
+ 
+     pModesetUpdateState->windowMappingChanged = FALSE;
+@@ -1287,7 +1358,8 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+ 
+         for (win = 0; win < pDevEvo->numWindows; win++) {
+             NvU32 data = nvDmaLoadPioMethod(pCoreDma, NVC37D_WINDOW_SET_CONTROL(win));
+-            NvU32 head = GetWindowOwnerHead(pDevEvo, win);
++            NvU32 head = AdoptWindowOwnerHead(pDevEvo, win,
++                                              GetWindowOwnerHead(pDevEvo, win));
+ 
+             if (DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER, data) != head) {
+                 pModesetUpdateState->windowMappingChanged = TRUE;
+@@ -1326,7 +1398,7 @@ void nvEvoInitWindowMappingC5(const NVDispEvoRec *pDispEvo,
+             DRF_DEF(C57D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _UPSCALING_ALLOWED, _FALSE);
+ 
+         nvDmaSetStartEvoMethod(pChannel, NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS(win), 1);
+-        nvDmaSetEvoMethodData(pChannel, bounds);
++        nvDmaSetEvoMethodData(pChannel, AdoptWindowUsageBounds(pDevEvo, win, bounds));
+ 
+         nvDmaSetStartEvoMethod(pChannel, NVC37D_WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(win), 1);
+         nvDmaSetEvoMethodData(pChannel, 0);
+@@ -2516,7 +2588,8 @@ static void SetScalingUsageBoundsOneWindow5(
+             DRF_DEF(C57D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _UPSCALING_ALLOWED, _FALSE));
+     nvDmaSetStartEvoMethod(pChannel,
+         NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS(window), 1);
+-    nvDmaSetEvoMethodData(pChannel, setWindowUsageBounds);
++    nvDmaSetEvoMethodData(pChannel,
++        AdoptWindowUsageBounds(pDevEvo, window, setWindowUsageBounds));
+ }
+ 
+ static NvBool EvoSetUsageBounds3(NVDevEvoPtr pDevEvo, NvU32 sd, NvU32 head,
+@@ -5853,7 +5926,8 @@ static NvBool EvoSetViewportInOut3(NVDevEvoPtr pDevEvo, const int head,
+         }
+ 
+         nvDmaSetStartEvoMethod(pChannel, NVC37D_WINDOW_SET_WINDOW_USAGE_BOUNDS(win), 1);
+-        nvDmaSetEvoMethodData(pChannel, setWindowUsageBounds);
++        nvDmaSetEvoMethodData(pChannel,
++            AdoptWindowUsageBounds(pDevEvo, win, setWindowUsageBounds));
+     }
+ 
+     return scalingUsageBounds.vUpscalingAllowed;
+@@ -7867,3 +7941,179 @@ NVEvoHAL nvEvoC6 = {
+     },
+ };
+ 
++
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1071): read back what the firmware (GOP) left
++ * in the display engine, right after the core channel is allocated and before
++ * NVKMS sends any methods. See NVDispEvoRec::fwBoot.
++ */
++void nvEvoReadFirmwareBootStateC5(NVDevEvoPtr pDevEvo)
++{
++    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
++    const void *pCoreDma;
++    NvU32 head, win, sor;
++
++    if (pDispEvo == NULL) {
++        return;
++    }
++    pDispEvo->fwBoot.valid = FALSE;
++    pDispEvo->fwBoot.adoptHeadsMask = 0;
++    pDispEvo->fwBoot.noTmoWindowsMask = 0;
++    pDispEvo->fwBoot.fwBoundsWindowsMask = 0;
++    pDispEvo->fwBoot.unassignedWindowsMask = 0;
++
++    if ((pDevEvo->numSubDevices != 1) || (pDevEvo->core == NULL) ||
++        ((pDevEvo->core->hwclass != NVC57D_CORE_CHANNEL_DMA) &&
++         (pDevEvo->core->hwclass != NVC67D_CORE_CHANNEL_DMA) &&
++         (pDevEvo->core->hwclass != NVC77D_CORE_CHANNEL_DMA))) {
++        return;
++    }
++
++    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
++    if (pCoreDma == NULL || pDispEvo->fwBoot.headsMask == 0) {
++        return;
++    }
++
++    for (head = 0; head < pDevEvo->numHeads &&
++                   head < NVKMS_MAX_HEADS_PER_DISP; head++) {
++        pDispEvo->fwBoot.rasterSize[head] =
++            nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_RASTER_SIZE(head));
++        pDispEvo->fwBoot.rasterSyncEnd[head] =
++            nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_RASTER_SYNC_END(head));
++        pDispEvo->fwBoot.rasterBlankEnd[head] =
++            nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_RASTER_BLANK_END(head));
++        pDispEvo->fwBoot.rasterBlankStart[head] =
++            nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_RASTER_BLANK_START(head));
++        pDispEvo->fwBoot.pixelClockHz[head] =
++            DRF_VAL(C57D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY, _HERTZ,
++                    nvDmaLoadPioMethod(pCoreDma,
++                        NVC57D_HEAD_SET_PIXEL_CLOCK_FREQUENCY(head)));
++        pDispEvo->fwBoot.controlOutputResource[head] =
++            nvDmaLoadPioMethod(pCoreDma,
++                               NVC57D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head));
++    }
++
++    for (sor = 0; sor < ARRAY_LEN(pDispEvo->fwBoot.sorControl); sor++) {
++        pDispEvo->fwBoot.sorControl[sor] =
++            nvDmaLoadPioMethod(pCoreDma, NVC57D_SOR_SET_CONTROL(sor));
++    }
++
++    for (win = 0; win < pDevEvo->numWindows &&
++                  win < NVKMS_MAX_WINDOWS_PER_DISP; win++) {
++        pDispEvo->fwBoot.windowOwner[win] =
++            DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER,
++                    nvDmaLoadPioMethod(pCoreDma, NVC37D_WINDOW_SET_CONTROL(win)));
++        pDispEvo->fwBoot.windowUsageBounds[win] =
++            nvDmaLoadPioMethod(pCoreDma,
++                               NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS(win));
++    }
++
++    pDispEvo->fwBoot.valid = TRUE;
++}
++
++/*
++ * NextBSD (E93): does the firmware's head send exactly the signal NVKMS is
++ * about to program: same raster, pixel clock, sync polarities and pixel depth,
++ * through this connector's SOR, with TMDS? (DisplayPort is left out: its link
++ * state lives in DPLib, which would need its own takeover.)
++ */
++NvBool nvEvoFirmwareHeadMatchesC5(const NVDispEvoRec *pDispEvo,
++                                  const NvU32 head,
++                                  const NVConnectorEvoRec *pConnectorEvo,
++                                  const NVHwModeTimingsEvo *pTimings,
++                                  const enum nvKmsPixelDepth pixelDepth)
++{
++    NvU32 hwProtocol, ctrl, sor;
++
++    if (!pDispEvo->fwBoot.valid || head >= NVKMS_MAX_HEADS_PER_DISP ||
++        pConnectorEvo == NULL) {
++        return FALSE;
++    }
++
++    switch (pTimings->protocol) {
++    case NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A:
++        hwProtocol = NVC37D_SOR_SET_CONTROL_PROTOCOL_SINGLE_TMDS_A;
++        break;
++    case NVKMS_PROTOCOL_SOR_SINGLE_TMDS_B:
++        hwProtocol = NVC37D_SOR_SET_CONTROL_PROTOCOL_SINGLE_TMDS_B;
++        break;
++    case NVKMS_PROTOCOL_SOR_DUAL_TMDS:
++        hwProtocol = NVC37D_SOR_SET_CONTROL_PROTOCOL_DUAL_TMDS;
++        break;
++    default:
++        return FALSE;
++    }
++
++    if (pTimings->yuv420Mode != NV_YUV420_MODE_NONE ||
++        pTimings->doubleScan || pTimings->hdmi3D) {
++        return FALSE;
++    }
++
++    if ((pDispEvo->fwBoot.rasterSize[head] !=
++            (DRF_NUM(C57D, _HEAD_SET_RASTER_SIZE, _WIDTH, pTimings->rasterSize.x) |
++             DRF_NUM(C57D, _HEAD_SET_RASTER_SIZE, _HEIGHT, pTimings->rasterSize.y))) ||
++        (pDispEvo->fwBoot.rasterSyncEnd[head] !=
++            (DRF_NUM(C57D, _HEAD_SET_RASTER_SYNC_END, _X, pTimings->rasterSyncEnd.x) |
++             DRF_NUM(C57D, _HEAD_SET_RASTER_SYNC_END, _Y, pTimings->rasterSyncEnd.y))) ||
++        (pDispEvo->fwBoot.rasterBlankEnd[head] !=
++            (DRF_NUM(C57D, _HEAD_SET_RASTER_BLANK_END, _X, pTimings->rasterBlankEnd.x) |
++             DRF_NUM(C57D, _HEAD_SET_RASTER_BLANK_END, _Y, pTimings->rasterBlankEnd.y))) ||
++        (pDispEvo->fwBoot.rasterBlankStart[head] !=
++            (DRF_NUM(C57D, _HEAD_SET_RASTER_BLANK_START, _X, pTimings->rasterBlankStart.x) |
++             DRF_NUM(C57D, _HEAD_SET_RASTER_BLANK_START, _Y, pTimings->rasterBlankStart.y))) ||
++        (pDispEvo->fwBoot.pixelClockHz[head] != pTimings->pixelClock * 1000)) {
++        return FALSE;
++    }
++
++    ctrl = pDispEvo->fwBoot.controlOutputResource[head];
++    if ((DRF_VAL(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _PIXEL_DEPTH, ctrl) !=
++            nvEvoGetPixelDepthC3(pixelDepth)) ||
++        (DRF_VAL(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _HSYNC_POLARITY, ctrl) !=
++            (pTimings->hSyncPol ? 1U : 0U)) ||
++        (DRF_VAL(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _VSYNC_POLARITY, ctrl) !=
++            (pTimings->vSyncPol ? 1U : 0U))) {
++        return FALSE;
++    }
++
++    sor = pConnectorEvo->or.primary;
++    if (sor >= ARRAY_LEN(pDispEvo->fwBoot.sorControl)) {
++        return FALSE;
++    }
++    ctrl = pDispEvo->fwBoot.sorControl[sor];
++    if (((DRF_VAL(C37D, _SOR_SET_CONTROL, _OWNER_MASK, ctrl) & NVBIT(head)) == 0) ||
++        (DRF_VAL(C37D, _SOR_SET_CONTROL, _PROTOCOL, ctrl) != hwProtocol)) {
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
++/*
++ * NextBSD (E93): give a window that the firmware left without an owner (see
++ * NVDispEvoRec::fwBoot.unassignedWindowsMask) to its head, in the UPDATE that
++ * lights the head. Like EvoInitWindowMapping3(), that UPDATE must not be
++ * interlocked with the window's channel.
++ */
++void nvEvoAssignWindowOwnerC5(const NVDispEvoRec *pDispEvo,
++                              const NvU32 win, const NvU32 head,
++                              NVEvoModesetUpdateState *pModesetUpdateState)
++{
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++    NVEvoUpdateState *updateState = &pModesetUpdateState->updateState;
++    NVEvoChannelPtr pChannel = pDevEvo->core;
++
++    nvPushEvoSubDevMaskDisp(pDispEvo);
++
++    nvUpdateUpdateState(pDevEvo, updateState, pChannel);
++
++    nvDmaSetStartEvoMethod(pChannel, NVC37D_WINDOW_SET_CONTROL(win), 1);
++    nvDmaSetEvoMethodData(pChannel,
++        DRF_NUM(C37D, _WINDOW_SET_CONTROL, _OWNER, head));
++
++    nvDisableCoreInterlockUpdateState(pDevEvo, updateState,
++                                      pDevEvo->window[win]);
++
++    nvPopEvoSubDevMask(pDevEvo);
++
++    pModesetUpdateState->windowMappingChanged = TRUE;
++}
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index d7850d7..c468f53 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -101,6 +101,97 @@
+ #include "nvkms-modeset-workarea.h"
+ #include "nvkms-attributes.h"
+ #include "nvkms-headsurface-config.h"
++#include "nvkms-evo3.h"
++#include <class/clc57d.h> // NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS_*
++
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1071): the first modeset after the firmware
++ * (GOP) handed over the display normally shuts every lit head down and
++ * relights it, even when it asks for the very same signal, and the sink then
++ * shows black for about a second while it re-locks. Instead, take a firmware
++ * head over in place when the new configuration drives the same connector
++ * with exactly the signal the firmware sends: NVKMS leaves the head's
++ * timings, output resource and OR attachment alone and only programs the rest
++ * of its state (usage bounds, LUTs, windows) in the same UPDATE.
++ */
++static void
++AdoptFirmwareHeads(NVDispEvoPtr pDispEvo,
++                   const NVProposedModeSetHwStateOneDisp *pProposedDisp,
++                   const NvBool updateCoreFirst)
++{
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++    NvU32 apiHead;
++
++    pDispEvo->fwBoot.adoptHeadsMask = 0;
++
++    /* Only the first modeset after the core channel was allocated. */
++    if (!updateCoreFirst || !pDispEvo->fwBoot.valid ||
++        pDispEvo->fwBoot.headsMask == 0) {
++        return;
++    }
++
++    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
++        const NVProposedModeSetStateOneApiHead *pProposedApiHead =
++            &pProposedDisp->apiHead[apiHead];
++        const NVProposedModeSetHwStateOneHead *pProposedHead;
++        NvU32 head, win;
++
++        if (nvPopCount32(pProposedApiHead->hwHeadsMask) != 1) {
++            continue;
++        }
++        head = BIT_IDX_32(pProposedApiHead->hwHeadsMask);
++
++        if ((pDispEvo->fwBoot.headsMask & NVBIT(head)) == 0) {
++            continue;
++        }
++
++        pProposedHead = &pProposedDisp->head[head];
++
++        if ((pProposedHead->pConnectorEvo == NULL) ||
++            (pProposedHead->pConnectorEvo !=
++                pDispEvo->headState[head].pConnectorEvo) ||
++            nvConnectorUsesDPLib(pProposedHead->pConnectorEvo) ||
++            (pProposedApiHead->dscInfo.type != NV_DSC_INFO_EVO_TYPE_DISABLED)) {
++            continue;
++        }
++
++        if (!nvEvoFirmwareHeadMatchesC5(
++                pDispEvo, head, pProposedHead->pConnectorEvo,
++                &pProposedHead->timings,
++                nvEvoDpyColorToPixelDepth(&pProposedApiHead->attributes.color))) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "Head %u: new mode differs from the firmware's; "
++                         "full modeset", head);
++            continue;
++        }
++
++        pDispEvo->fwBoot.adoptHeadsMask |= NVBIT(head);
++
++        for (win = 0; win < pDevEvo->numWindows && win < 32; win++) {
++            if ((pDevEvo->headForWindow[win] != head) &&
++                (pDispEvo->fwBoot.windowOwner[win] != head)) {
++                continue;
++            }
++            if (pDispEvo->fwBoot.windowOwner[win] ==
++                    NVC57D_WINDOW_SET_CONTROL_OWNER_NONE) {
++                pDispEvo->fwBoot.fwBoundsWindowsMask |= NVBIT(win);
++            } else if (DRF_VAL(C57D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _TMO_LUT_ALLOWED,
++                               pDispEvo->fwBoot.windowUsageBounds[win]) == 0) {
++                pDispEvo->fwBoot.noTmoWindowsMask |= NVBIT(win);
++            }
++        }
++
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "Head %u: taking over the firmware's display in place "
++                     "(raster %ux%u, %u kHz; windows: no TMO 0x%x, "
++                     "firmware bounds 0x%x)", head,
++                     pProposedHead->timings.rasterSize.x,
++                     pProposedHead->timings.rasterSize.y,
++                     pProposedHead->timings.pixelClock,
++                     pDispEvo->fwBoot.noTmoWindowsMask,
++                     pDispEvo->fwBoot.fwBoundsWindowsMask);
++    }
++}
+ 
+ static NvBool
+ AssignProposedHdmiFrlConfig(
+@@ -703,6 +794,24 @@ static NvU32 GetFreeHeads(const NVDevEvoRec *pDevEvo,
+ {
+     NvU32 foundHead = NV_INVALID_HEAD;
+ 
++    /*
++     * NextBSD (E93): until the first modeset, prefer the head the firmware
++     * drives this connector with, so that it can be taken over in place
++     * (see NVDispEvoRec::fwBoot).
++     */
++    if ((pDpyEvo != NULL) && pDpyEvo->pDispEvo->fwBoot.valid) {
++        const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
++        NvU32 head;
++
++        FOR_EACH_INDEX_IN_MASK(32, head, pDispEvo->fwBoot.headsMask) {
++            if ((pDispEvo->headState[head].pConnectorEvo ==
++                    pDpyEvo->pConnectorEvo) &&
++                HeadIsFree(pDevEvo, apiHead, freeHwHeadsMask, head)) {
++                return head;
++            }
++        } FOR_EACH_INDEX_IN_MASK_END;
++    }
++
+     for (NvS32 head = (pDevEvo->numHeads - 1); head >= 0; head--) {
+         if (HeadIsFree(pDevEvo, apiHead, freeHwHeadsMask, head)) {
+             if ((foundHead == NV_INVALID_HEAD) ||
+@@ -2577,13 +2686,28 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
+     const NvU32 sd = pDispEvo->displayOwner;
+     NVDispHeadStateEvoPtr pHeadState = &pDispEvo->headState[head];
+ 
+-    nvHdmiDpEnableDisableAudio(pDispEvo, head, FALSE /* enable */);
++    if (pDispEvo->fwBoot.adoptHeadsMask & NVBIT(head)) {
++        /*
++         * NextBSD (E93): the head is taken over from the firmware in place
++         * and keeps driving its OR; only NVKMS's software state is reset.
++         */
++    } else {
++        nvHdmiDpEnableDisableAudio(pDispEvo, head, FALSE /* enable */);
+ 
+-    nvEvoDetachConnector(pHeadState->pConnectorEvo, head,
+-                         &pWorkArea->modesetUpdateState);
++        nvEvoDetachConnector(pHeadState->pConnectorEvo, head,
++                             &pWorkArea->modesetUpdateState);
+ 
+-    nvEvoDisableHwYUV420Packer(pDispEvo, head,
+-        &pWorkArea->modesetUpdateState.updateState);
++        nvEvoDisableHwYUV420Packer(pDispEvo, head,
++            &pWorkArea->modesetUpdateState.updateState);
++
++        /* Once the head goes dark, its windows' usage bounds are free again. */
++        for (NvU32 win = 0; win < pDevEvo->numWindows && win < 32; win++) {
++            if (pDevEvo->headForWindow[win] == head) {
++                pDispEvo->fwBoot.noTmoWindowsMask &= ~NVBIT(win);
++                pDispEvo->fwBoot.fwBoundsWindowsMask &= ~NVBIT(win);
++            }
++        }
++    }
+ 
+     pHeadState->pConnectorEvo = NULL;
+ 
+@@ -2834,7 +2958,17 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
+         nvEvoDpyColorToPixelDepth(&pProposedApiHead->attributes.color);
+     pHeadState->audio = pProposedHead->audio;
+ 
+-    nvEvoSetTimings(pDispEvo, head, updateState);
++    /*
++     * NextBSD (E93): a head taken over from the firmware already drives
++     * exactly these timings through this OR (see AdoptFirmwareHeads());
++     * rewriting them would make the display engine shut it down and relight
++     * it.
++     */
++    const NvBool adopt = (pDispEvo->fwBoot.adoptHeadsMask & NVBIT(head)) != 0;
++
++    if (!adopt) {
++        nvEvoSetTimings(pDispEvo, head, updateState);
++    }
+ 
+     pHeadState->multiTileConfig = pProposedHead->multiTileConfig;
+     if (pDispEvo->pDevEvo->hal->SetMultiTileConfig != NULL) {
+@@ -2853,10 +2987,12 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
+                       &pProposedApiHead->attributes.dithering,
+                       updateState);
+ 
+-    nvEvoHeadSetControlOR(pDispEvo,
+-                          head,
+-                          &pProposedApiHead->attributes.color,
+-                          updateState);
++    if (!adopt) {
++        nvEvoHeadSetControlOR(pDispEvo,
++                              head,
++                              &pProposedApiHead->attributes.color,
++                              updateState);
++    }
+ 
+     /* Update hardware's current colorSpace and colorRange */
+     nvUpdateCurrentHardwareColorSpaceAndRangeEvo(pDispEvo,
+@@ -2864,11 +3000,36 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
+                                                  &pProposedApiHead->attributes.color,
+                                                  updateState);
+ 
+-    nvEvoAttachConnector(pProposedHead->pConnectorEvo,
+-                         head,
+-                         isPrimaryHead,
+-                         pProposedHead->pDpLibModesetState,
+-                         pModesetUpdateState);
++    if (!adopt) {
++        nvEvoAttachConnector(pProposedHead->pConnectorEvo,
++                             head,
++                             isPrimaryHead,
++                             pProposedHead->pDpLibModesetState,
++                             pModesetUpdateState);
++    } else {
++        NVConnectorEvoRec *pConnectorEvo = pProposedHead->pConnectorEvo;
++        NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++
++        /* The OR is already driven by this head: software state only. */
++        pConnectorEvo->or.ownerHeadMask[pConnectorEvo->or.primary] |=
++            NVBIT(head);
++
++        /*
++         * But tell RM which DisplayID is on the head: the firmware leaves
++         * it unset, and without it RM doesn't complete the supervisor
++         * sequence of the UPDATE (the core channel stays busy).
++         */
++        nvPushEvoSubDevMask(pDevEvo, 1 << pDispEvo->displayOwner);
++        pDevEvo->hal->HeadSetDisplayId(pDevEvo, head, pHeadState->activeRmId,
++                                       updateState);
++        nvPopEvoSubDevMask(pDevEvo);
++
++        pModesetUpdateState->connectorIds =
++            nvAddDpyIdToDpyIdList(pConnectorEvo->displayId,
++                                  pModesetUpdateState->connectorIds);
++        pModesetUpdateState->pDpLibModesetState[head] =
++            pProposedHead->pDpLibModesetState;
++    }
+ 
+     nvSetViewPortsEvo(pDispEvo, head, updateState);
+ 
+@@ -3423,6 +3584,29 @@ ApplyProposedModeSetHwStateOneDisp(
+         pDevEvo->hal->InitWindowMapping(pDispEvo, &pWorkArea->modesetUpdateState);
+     }
+ 
++    /*
++     * NextBSD (E93): a window the firmware left without an owner gets its
++     * head in the UPDATE that lights that head (see
++     * NVDispEvoRec::fwBoot.unassignedWindowsMask).
++     */
++    if (pDispEvo->fwBoot.unassignedWindowsMask != 0) {
++        for (head = 0; head < pDevEvo->numHeads; head++) {
++            if (nvHeadIsActive(pDispEvo, head) ||
++                (pProposedDisp->head[head].pConnectorEvo == NULL)) {
++                continue;
++            }
++            for (NvU32 win = 0; win < pDevEvo->numWindows && win < 32; win++) {
++                if ((pDevEvo->headForWindow[win] != head) ||
++                    ((pDispEvo->fwBoot.unassignedWindowsMask & NVBIT(win)) == 0)) {
++                    continue;
++                }
++                nvEvoAssignWindowOwnerC5(pDispEvo, win, head,
++                                         &pWorkArea->modesetUpdateState);
++                pDispEvo->fwBoot.unassignedWindowsMask &= ~NVBIT(win);
++            }
++        }
++    }
++
+     /*
+      * Temporarily lock to the max DRAM frequency to prevent mclk switch events
+      * from being requested. Display can't tolerate mclk switch events during
+@@ -4054,12 +4238,20 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+     pDevEvo->coreInitMethodsPending = FALSE;
+ 
+     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
++        AdoptFirmwareHeads(pDispEvo, &pProposed->disp[dispIndex],
++                           updateCoreFirst);
++
+         ApplyProposedModeSetHwStateOneDisp(pDispEvo,
+                                            pProposed,
+                                            &pProposed->disp[dispIndex],
+                                            pWorkArea,
+                                            updateCoreFirst,
+                                            bypassComposition);
++
++        /* The firmware's state is only good for the first modeset. */
++        pDispEvo->fwBoot.adoptHeadsMask = 0;
++        pDispEvo->fwBoot.headsMask = 0;
++        pDispEvo->fwBoot.valid = FALSE;
+     }
+ 
+     nvEnableVrr(pDevEvo);
+diff --git a/src/nvidia-modeset/src/nvkms-rm.c b/src/nvidia-modeset/src/nvkms-rm.c
+index d2e1081..29e95e5 100644
+--- a/src/nvidia-modeset/src/nvkms-rm.c
++++ b/src/nvidia-modeset/src/nvkms-rm.c
+@@ -1297,6 +1297,9 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
+     // Track the assigned head.
+     pConnectorEvo->or.ownerHeadMask[params.index] |= NVBIT(head);
+ 
++    /* NextBSD (E93): see NVDispEvoRec::fwBoot. */
++    pDispEvo->fwBoot.headsMask |= NVBIT(head);
++
+     nvEvoStateStartNoLock(&pDispEvo->pDevEvo->gpus[pDispEvo->displayOwner]);
+ }
+ 
