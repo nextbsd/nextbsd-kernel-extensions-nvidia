@@ -66,6 +66,10 @@ already deletes, and every other gate takes the same branch at 1501000 and 27000
 
 `patches/freebsd-ports/` holds the FreeBSD port's driver patches, pinned to one ports commit (see its README).
 
+`patches/nextbsd/` holds NextBSD's own driver patches, applied in order after the port's patches and
+`nvidia-portpatch.sh`. `0001` keeps the boot display's mode in nvidia-drm's initial CRTC state, so WindowServer's
+first commit of that mode needn't be a full modeset (E93, nextbsd/nextbsd#1071).
+
 ## Userland bundle and Mesa
 
 `NVIDIA595.bundle` does not carry `libgbm.so.1`. NextBSD-mesa provides it in `/usr/X11/lib`, and nextbsd-pkg lists

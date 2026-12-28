@@ -1,0 +1,394 @@
+nvidia-drm: keep the boot display's mode until the first DRM master
+
+NextBSD (E93, nextbsd/nextbsd#1071). Applied to src/nvidia-drm after the
+FreeBSD port's SUB_PATCHES and tools/nvidia-portpatch.sh.
+
+Our build runs nvidia-drm with fbdev off, so nothing modesets at load: NVKMS
+restores the console in the booter's mode and efifb keeps drawing until
+WindowServer becomes DRM master. DRM's CRTC state starts empty, though, so
+WindowServer's first commit is a full modeset (link retrain, ~1 s black on the
+ROG Strix G16) even for the mode already on screen.
+
+- nv_drm_adopt_boot_mode(), at the end of nv_drm_dev_load(): when NVKMS
+  reports a VT framebuffer on this GPU and the console is graphical, seed one
+  CRTC's initial state (and its connector's) with the connector's EDID mode of
+  the console size (drm.ko's drm_client_boot_console_mode(), the source the
+  drm-kmod drivers use since graphics#154), active, with the matching NVKMS
+  request. Exactly one connected display, else nothing changes.
+- nv_drm_crtc_atomic_check(): on a CRTC still in the adopted mode, a commit of
+  the same mode (atomic MODE_ID marks it changed anyway) sets no modeChanged.
+- nv_drm_atomic_check(): if NVKMS rejects that as a flip, request the full
+  modeset (mode, displays, active) and check again, so the worst case is the
+  behaviour before this patch.
+- nv_drm_atomic_commit(): the first commit clears the adoption.
+
+NVIDIA's own takeover blank at load (NVKMS allocating the core channel, inside
+the prebuilt nv-modeset-kernel.o) is not reachable from here.
+
+diff --git a/src/nvidia-drm/nvidia-drm-crtc.c b/src/nvidia-drm/nvidia-drm-crtc.c
+index 8a6d3cd..8fd8221 100644
+--- a/src/nvidia-drm/nvidia-drm-crtc.c
++++ b/src/nvidia-drm/nvidia-drm-crtc.c
+@@ -2461,7 +2461,30 @@ static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
+         &nv_crtc_state->req_config;
+     int ret = 0;
+ 
+-    if (crtc_state->mode_changed) {
++    bool mode_changed = crtc_state->mode_changed;
++
++#if defined(__FreeBSD__)
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): an atomic commit that sets
++     * MODE_ID always marks the mode changed, even when the new blob holds
++     * the mode already on screen. For a CRTC still running the adopted
++     * boot mode, a commit of that same mode is not a modeset for NVKMS.
++     * If NVKMS rejects it, nv_drm_atomic_check() retries it as one
++     * (nv_drm_boot_mode_force_modeset()).
++     */
++    if (mode_changed && nv_crtc->boot_mode_adopted) {
++        struct drm_crtc_state *old_crtc_state =
++            drm_atomic_get_old_crtc_state(crtc_state->state, crtc);
++
++        if (old_crtc_state != NULL && old_crtc_state->enable &&
++            crtc_state->enable &&
++            drm_mode_equal(&old_crtc_state->mode, &crtc_state->mode)) {
++            mode_changed = false;
++        }
++    }
++#endif
++
++    if (mode_changed) {
+         drm_mode_to_nvkms_display_mode(&crtc_state->mode,
+                                        &req_config->modeSetConfig.mode);
+         req_config->flags.modeChanged = NV_TRUE;
+@@ -3177,4 +3200,243 @@ int nv_drm_get_crtc_crc32_ioctl(struct drm_device *dev,
+     return 0;
+ }
+ 
++#if defined(__FreeBSD__)
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1071): keep the boot display's mode until the
++ * display server's first commit.
++ *
++ * Our build runs nvidia-drm with fbdev off, so nothing in the kernel modesets
++ * at load: NVKMS takes the display engine and restores the console in the
++ * mode the booter set (its own nvEvoRestoreConsole()), and the efifb console
++ * keeps drawing into the boot framebuffer until the first DRM master
++ * (WindowServer) takes the screen. DRM's state for every CRTC starts empty,
++ * though, so that first commit is a full modeset (link retrain, about a
++ * second of black on the ROG Strix G16) even when it asks for the very mode
++ * on screen.
++ *
++ * nv_drm_adopt_boot_mode() seeds the initial state of one CRTC with the
++ * console's mode, the way i915 reads its state out: the platform expert's
++ * console size (hw.iokit.console.*, read through drm.ko's
++ * drm_client_boot_console_mode(), the same source the other drivers use,
++ * graphics#154), matched to the connector's EDID mode of that size, which is
++ * the mode NVKMS restored. A same-mode first commit then carries no
++ * modeChanged/displaysChanged/activeChanged flags. If NVKMS refuses that as a
++ * flip, the first commit falls back to the full modeset it was before
++ * (nv_drm_boot_mode_force_modeset()), so the worst case is today's behaviour.
++ *
++ * Adopted only when NVKMS reports a VT framebuffer on this GPU (it is the
++ * boot display), the console is graphical, and exactly one connector is
++ * connected and lists a non-interlaced mode of the console's size.
++ */
++
++/* drm.ko (drm-kmod patch 0013, nextbsd-kernel-extensions-graphics). */
++extern bool drm_client_boot_console_mode(unsigned int *width,
++                                         unsigned int *height);
++
++static struct drm_display_mode *
++nv_drm_boot_mode_find(struct drm_connector *connector,
++                      unsigned int width, unsigned int height)
++{
++    struct drm_display_mode *mode, *found = NULL;
++
++    list_for_each_entry(mode, &connector->modes, head) {
++        if (mode->hdisplay != width || mode->vdisplay != height ||
++            (mode->flags & DRM_MODE_FLAG_INTERLACE)) {
++            continue;
++        }
++        if (mode->type & DRM_MODE_TYPE_PREFERRED) {
++            return mode;
++        }
++        if (found == NULL) {
++            found = mode;
++        }
++    }
++    return found;
++}
++
++void nv_drm_adopt_boot_mode(struct nv_drm_device *nv_dev)
++{
++    struct drm_device *dev = nv_dev->dev;
++    struct drm_connector_list_iter conn_iter;
++    struct drm_connector *connector, *conn = NULL;
++    struct nv_drm_connector *nv_connector;
++    struct nv_drm_encoder *nv_encoder;
++    struct drm_display_mode *mode;
++    struct drm_crtc *crtc = NULL, *c;
++    struct drm_crtc_state *crtc_state;
++    struct nv_drm_crtc_state *nv_crtc_state;
++    struct NvKmsKapiHeadModeSetConfig *config;
++    unsigned int width, height;
++    int connected = 0;
++
++    if (nv_dev->vtFbBaseAddress == 0) {
++        return; /* NVKMS found no console framebuffer on this GPU */
++    }
++    if (!drm_client_boot_console_mode(&width, &height)) {
++        return; /* text boot (-v, -s, serial) */
++    }
++
++    mutex_lock(&dev->mode_config.mutex);
++
++    drm_connector_list_iter_begin(dev, &conn_iter);
++    drm_for_each_connector_iter(connector, &conn_iter) {
++        connector->funcs->fill_modes(connector,
++                                     dev->mode_config.max_width,
++                                     dev->mode_config.max_height);
++        if (connector->status != connector_status_connected) {
++            continue;
++        }
++        connected++;
++        if (conn == NULL) {
++            conn = connector;
++            drm_connector_get(conn);
++        }
++    }
++    drm_connector_list_iter_end(&conn_iter);
++
++    if (conn == NULL) {
++        goto out_unlock;
++    }
++    if (connected != 1) {
++        NV_DRM_DEV_LOG_INFO(nv_dev,
++            "boot mode %ux%u not adopted: %d displays connected",
++            width, height, connected);
++        goto out_put;
++    }
++
++    nv_connector = to_nv_connector(conn);
++    nv_encoder = nv_connector->nv_detected_encoder;
++    mode = nv_drm_boot_mode_find(conn, width, height);
++    if (nv_encoder == NULL || mode == NULL) {
++        NV_DRM_DEV_LOG_INFO(nv_dev,
++            "boot mode %ux%u not adopted: the display lists no such mode",
++            width, height);
++        goto out_put;
++    }
++
++    nv_drm_for_each_crtc(c, dev) {
++        if (nv_encoder->base.possible_crtcs & drm_crtc_mask(c)) {
++            crtc = c;
++            break;
++        }
++    }
++    if (crtc == NULL) {
++        goto out_put;
++    }
++
++    drm_modeset_lock_all(dev);
++
++    crtc_state = crtc->state;
++    nv_crtc_state = to_nv_crtc_state(crtc_state);
++
++    if (crtc_state->enable || conn->state->crtc != NULL ||
++        drm_atomic_set_mode_for_crtc(crtc_state, mode) != 0) {
++        drm_modeset_unlock_all(dev);
++        goto out_put;
++    }
++    crtc_state->active = true;
++    crtc_state->encoder_mask |= drm_encoder_mask(&nv_encoder->base);
++    crtc_state->connector_mask |= drm_connector_mask(conn);
++
++    /* What drm_atomic_set_crtc_for_connector() does, with no atomic state. */
++    drm_connector_get(conn);
++    conn->state->crtc = crtc;
++    conn->state->best_encoder = &nv_encoder->base;
++
++    /* The NVKMS request this state stands for, inherited by duplicates. */
++    config = &nv_crtc_state->req_config.modeSetConfig;
++    drm_mode_to_nvkms_display_mode(&crtc_state->mode, &config->mode);
++    memset(config->displays, 0, sizeof(config->displays));
++    config->numDisplays = 0;
++    head_modeset_config_attach_connector(nv_connector, config);
++    config->bActive = NV_TRUE;
++
++    to_nv_crtc(crtc)->boot_mode_adopted = true;
++
++    drm_modeset_unlock_all(dev);
++
++    NV_DRM_DEV_LOG_INFO(nv_dev,
++        "boot mode adopted: %ux%u on head %u; first commit of it is a flip",
++        width, height, to_nv_crtc(crtc)->head);
++
++out_put:
++    drm_connector_put(conn);
++out_unlock:
++    mutex_unlock(&dev->mode_config.mutex);
++}
++
++/*
++ * NVKMS refused the commit as checked. If it involves a CRTC still running
++ * the adopted boot mode, request the full modeset that CRTC would have needed
++ * with an empty initial state, and let the caller check again. Returns true
++ * if it changed anything.
++ */
++bool nv_drm_boot_mode_force_modeset(nv_drm_atomic_state_base_t *state)
++{
++    struct drm_crtc *crtc;
++    struct drm_crtc_state *crtc_state;
++    struct drm_connector *connector;
++    struct drm_connector_state *conn_state;
++    bool forced = false;
++    int i, j;
++
++    for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++        struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
++        struct NvKmsKapiHeadRequestedConfig *req_config =
++            &to_nv_crtc_state(crtc_state)->req_config;
++        struct NvKmsKapiHeadModeSetConfig *config = &req_config->modeSetConfig;
++
++        if (!nv_crtc->boot_mode_adopted) {
++            continue;
++        }
++        nv_crtc->boot_mode_adopted = false;
++
++        drm_mode_to_nvkms_display_mode(&crtc_state->mode, &config->mode);
++        req_config->flags.modeChanged = NV_TRUE;
++
++        config->numDisplays = 0;
++        memset(config->displays, 0, sizeof(config->displays));
++        for_each_new_connector_in_state(state, connector, conn_state, j) {
++            if (conn_state->crtc == crtc) {
++                head_modeset_config_attach_connector(
++                    to_nv_connector(connector), config);
++            }
++        }
++        if (config->numDisplays == 0 && crtc_state->active) {
++            /* The connector isn't in this commit: it keeps the seeded one. */
++            struct drm_connector_list_iter conn_iter;
++
++            drm_connector_list_iter_begin(crtc->dev, &conn_iter);
++            drm_for_each_connector_iter(connector, &conn_iter) {
++                if (connector->state != NULL &&
++                    connector->state->crtc == crtc) {
++                    head_modeset_config_attach_connector(
++                        to_nv_connector(connector), config);
++                }
++            }
++            drm_connector_list_iter_end(&conn_iter);
++        }
++        req_config->flags.displaysChanged = NV_TRUE;
++
++        config->bActive = crtc_state->active;
++        req_config->flags.activeChanged = NV_TRUE;
++
++        forced = true;
++    }
++    return forced;
++}
++
++/* The first commit is done: from now on, NVIDIA's own rules apply. */
++void nv_drm_boot_mode_committed(nv_drm_atomic_state_base_t *state)
++{
++    struct drm_crtc *crtc;
++    struct drm_crtc_state *crtc_state;
++    int i;
++
++    for_each_old_crtc_in_state(state, crtc, crtc_state, i) {
++        to_nv_crtc(crtc)->boot_mode_adopted = false;
++    }
++}
++#endif /* __FreeBSD__ */
++
+ #endif
+diff --git a/src/nvidia-drm/nvidia-drm-crtc.h b/src/nvidia-drm/nvidia-drm-crtc.h
+index abdad9b..fe82c4d 100644
+--- a/src/nvidia-drm/nvidia-drm-crtc.h
++++ b/src/nvidia-drm/nvidia-drm-crtc.h
+@@ -66,6 +66,19 @@ struct nv_drm_crtc {
+ 
+     struct NvKmsLUTCaps olut_caps;
+ 
++#if defined(__FreeBSD__)
++    /**
++     * @boot_mode_adopted:
++     *
++     * NextBSD (E93, nextbsd/nextbsd#1071): the CRTC's initial state was
++     * seeded with the console's boot mode at load
++     * (nv_drm_adopt_boot_mode()), so a same-mode first commit from the
++     * display server need not be a full modeset. Cleared after the first
++     * commit that includes this CRTC.
++     */
++    bool boot_mode_adopted;
++#endif
++
+     struct drm_crtc base;
+ };
+ 
+@@ -336,6 +349,12 @@ int nv_drm_get_crtc_crc32_ioctl(struct drm_device *dev,
+ int nv_drm_get_crtc_crc32_v2_ioctl(struct drm_device *dev,
+                                    void *data, struct drm_file *filep);
+ 
++#if defined(__FreeBSD__)
++void nv_drm_adopt_boot_mode(struct nv_drm_device *nv_dev);
++bool nv_drm_boot_mode_force_modeset(nv_drm_atomic_state_base_t *state);
++void nv_drm_boot_mode_committed(nv_drm_atomic_state_base_t *state);
++#endif
++
+ #endif /* NV_DRM_AVAILABLE */
+ 
+ #endif /* __NVIDIA_DRM_CRTC_H__ */
+diff --git a/src/nvidia-drm/nvidia-drm-drv.c b/src/nvidia-drm/nvidia-drm-drv.c
+index 802e5bc..0b37df3 100644
+--- a/src/nvidia-drm/nvidia-drm-drv.c
++++ b/src/nvidia-drm/nvidia-drm-drv.c
+@@ -843,6 +843,11 @@ static int nv_drm_dev_load(struct drm_device *dev)
+ 
+     mutex_unlock(&nv_dev->lock);
+ 
++#if defined(__FreeBSD__)
++    /* NextBSD (E93, nextbsd/nextbsd#1071): keep the boot mode. */
++    nv_drm_adopt_boot_mode(nv_dev);
++#endif
++
+     return 0;
+ }
+ 
+diff --git a/src/nvidia-drm/nvidia-drm-modeset.c b/src/nvidia-drm/nvidia-drm-modeset.c
+index 342821c..c4785f1 100644
+--- a/src/nvidia-drm/nvidia-drm-modeset.c
++++ b/src/nvidia-drm/nvidia-drm-modeset.c
+@@ -563,6 +563,18 @@ int nv_drm_atomic_check(struct drm_device *dev,
+     ret = nv_drm_atomic_apply_modeset_config(dev,
+                                              state, false /* commit */);
+ 
++#if defined(__FreeBSD__)
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): NVKMS refused a same-mode first
++     * commit on a CRTC seeded with the boot mode as a flip. Check it again
++     * as the full modeset it was before the seeding.
++     */
++    if (ret != 0 && nv_drm_boot_mode_force_modeset(state)) {
++        ret = nv_drm_atomic_apply_modeset_config(dev,
++                                                 state, false /* commit */);
++    }
++#endif
++
+ done:
+     return ret;
+ }
+@@ -747,6 +759,10 @@ int nv_drm_atomic_commit(struct drm_device *dev,
+         goto done;
+     }
+ 
++#if defined(__FreeBSD__)
++    nv_drm_boot_mode_committed(state);
++#endif
++
+     for_each_old_crtc_in_state(state, crtc, crtc_state, i) {
+         struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+         struct nv_drm_crtc_state *nv_new_crtc_state =

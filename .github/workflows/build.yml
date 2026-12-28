@@ -240,6 +240,14 @@ jobs:
           # graphics/nvidia-drm-kmod/Makefile.common).
           chmod +x nbkm-tools/tools/nvidia-portpatch.sh
           NVPP_DRM=1 nbkm-tools/tools/nvidia-portpatch.sh "${WRKSRC}" nvidia
+          # NextBSD's own patches (patches/nextbsd), on top of the port's
+          # edits, in order. Paths are src/-relative with a/ b/ prefixes, so
+          # -p1 from WRKSRC. A patch that doesn't apply fails the build.
+          for p in nbkm-tools/patches/nextbsd/*.patch; do
+            [ -e "$p" ] || continue
+            echo "applying NextBSD patch $(basename "$p")"
+            patch --forward --batch -E -p1 -d "${WRKSRC}" < "$p"
+          done
 
       - name: Build nvidia.ko + nvidia-modeset.ko against the kernel SDK
         run: |
