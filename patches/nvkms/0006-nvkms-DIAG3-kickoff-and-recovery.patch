@@ -1,0 +1,45 @@
+nvkms: DIAGNOSTIC 3 - SCDC around each UPDATE and after the commit (E93, not for merge)
+
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -2493,8 +2493,10 @@ KickoffModesetUpdateState(
+         }
+     }
+ 
++    nvDiagScdc(pDispEvo, "kickoff before");
+     nvDoIMPUpdateEvo(pDispEvo,
+                      &modesetUpdateState->updateState);
++    nvDiagScdc(pDispEvo, "kickoff after");
+ 
+     if (!nvDpyIdListIsEmpty(modesetUpdateState->connectorIds)) {
+         NVConnectorEvoRec *pConnectorEvo;
+@@ -4184,6 +4186,13 @@ done:
+  *                 the state of the hardware and software should not
+  *                 have been changed.
+  */
++static void DiagScdcTimer(void *dataPtr, NvU32 ms)
++{
++    char where[32];
++    nvkms_snprintf(where, sizeof(where), "+%u ms after commit", ms);
++    nvDiagScdc((const NVDispEvoRec *)dataPtr, where);
++}
++
+ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+                         struct NvKmsPerOpenDev *pOpenDev,
+                         const struct NvKmsSetModeRequest *pRequest,
+@@ -4397,6 +4406,14 @@ done:
+                      "DIAG2 %llu us setmode end ret %d committed %d",
+                      (unsigned long long)nvkms_get_usec(), ret, committed);
+         nvDiagScdc(pDispEvo, "setmode end");
++        if (committed) {
++            static const NvU32 ms[] = { 20, 50, 100, 200, 400, 700, 1000, 1500, 2000, 3000, 4000, 6000 };
++            NvU32 t;
++            for (t = 0; t < sizeof(ms) / sizeof(ms[0]); t++) {
++                (void)nvkms_alloc_timer(DiagScdcTimer, pDispEvo, ms[t],
++                                        (NvU64)ms[t] * 1000);
++            }
++        }
+     }
+ 
+     return ret;
