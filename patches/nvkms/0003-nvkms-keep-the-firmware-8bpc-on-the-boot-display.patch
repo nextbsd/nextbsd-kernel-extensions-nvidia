@@ -1,0 +1,96 @@
+nvkms: keep the firmware's 8 bpc on the boot display (E93)
+
+NextBSD (E93, nextbsd/nextbsd#1143). Applied after 0002.
+
+On the ROG Strix G16 (RTX 4060 Ti) with a 4K HDMI monitor, the GOP drives
+3840x2160 at 533.25 MHz, 24 bpp over TMDS. With no bpc in the request,
+NVKMS chose the sink's maximum, 10 bpc; at that clock 10 bpc needs HDMI
+FRL, so the first modeset changed both pixel depth and protocol, 0002 could
+not take the head over in place ("new mode differs from the firmware's"),
+and the first modeset was a full one.
+
+GetColorSpaceAndColorRange() now asks for 8 bpc when the request names no
+bpc and drives the connector the firmware lit at 24 bpp, at the firmware's
+pixel clock. The record (NVDispEvoRec::bootBpc8) outlives the first
+modeset, so later commits of the boot mode keep the link too; a request
+for another pixel clock on that connector drops it and gets NVKMS's normal
+choice. A client that names a bpc always gets it.
+
+This makes the takeover in place, but it does not remove the black on that
+setup: GSP firmware re-runs the HDMI 2.0 attach in the supervisor of the
+first UPDATE (the display ID goes from the GOP's 0 to the connector's), the
+sink loses TMDS lock for under 20 ms and the monitor resyncs. That part is a
+documented limit (#1143).
+diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -2045,6 +2045,19 @@ typedef struct _NVDispEvoRec {
+         NvU32 unassignedWindowsMask;
+     } fwBoot;
+ 
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1140): the connector the firmware lit at
++     * 8 bpc, and the pixel clock it ran. While a modeset asks for that
++     * connector at that pixel clock without naming a bpc, NVKMS keeps 8 bpc
++     * instead of the sink's maximum. Unlike fwBoot this outlives the first
++     * modeset, so a later commit of the boot mode doesn't change the link
++     * either; any other mode on the connector drops it.
++     */
++    struct {
++        const NVConnectorEvoRec *pConnectorEvo;
++        NvU64 pixelClockHz;
++    } bootBpc8;
++
+     NVDpyIdList       validDisplays;
+     NVDpyIdList       connectedDisplays;
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -385,6 +385,46 @@ GetColorSpaceAndColorRange(
+         requestedColorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+     }
+ 
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1140): keep the firmware's 8 bpc on the
++     * display it lit, for as long as the boot mode is asked for. On the ROG
++     * Strix G16 the GOP drives a 4K monitor at 3840x2160 (533.25 MHz) at
++     * 24 bpp over TMDS; NVKMS chose the sink's 10 bpc, which needs HDMI FRL
++     * at that clock, so the takeover was a full modeset and the monitor
++     * went black while it re-locked.
++     */
++    if (!pRequestHead->colorBpcSpecified && pOneArbitraryDpyEvo != NULL) {
++        NVDispEvoPtr pDispEvoRW = (NVDispEvoPtr)pDispEvo;
++        const NVConnectorEvoRec *pConnectorEvo =
++            pOneArbitraryDpyEvo->pConnectorEvo;
++        const NvU64 clk = pRequestHead->mode.timings.pixelClockHz;
++        NvU32 head;
++
++        if (pDispEvo->fwBoot.valid) {
++            for (head = 0; head < NVKMS_MAX_HEADS_PER_DISP; head++) {
++                if ((pDispEvo->fwBoot.headsMask & NVBIT(head)) != 0 &&
++                    pDispEvo->headState[head].pConnectorEvo == pConnectorEvo &&
++                    DRF_VAL(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE,
++                            _PIXEL_DEPTH,
++                            pDispEvo->fwBoot.controlOutputResource[head]) ==
++                        NVC57D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_PIXEL_DEPTH_BPP_24_444) {
++                    pDispEvoRW->bootBpc8.pConnectorEvo = pConnectorEvo;
++                    pDispEvoRW->bootBpc8.pixelClockHz =
++                        (NvU64)pDispEvo->fwBoot.pixelClockHz[head];
++                    break;
++                }
++            }
++        }
++
++        if (pDispEvo->bootBpc8.pConnectorEvo == pConnectorEvo) {
++            if (pDispEvo->bootBpc8.pixelClockHz == clk) {
++                requestedColorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
++            } else {
++                pDispEvoRW->bootBpc8.pConnectorEvo = NULL;
++            }
++        }
++    }
++
+     if (pRequestHead->flip.colorimetry.specified) {
+         colorimetry = pRequestHead->flip.colorimetry.val;
+     } else {
