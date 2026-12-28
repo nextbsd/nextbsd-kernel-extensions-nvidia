@@ -1,0 +1,56 @@
+nvkms: DIAGNOSTIC - log firmware vs proposed head at takeover (E93, not for merge)
+
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -8030,6 +8030,51 @@
+         return FALSE;
+     }
+ 
++    /* NextBSD diagnostic (E93, not for merge): firmware vs proposed head. */
++    {
++        const NvU32 fwCtrl = pDispEvo->fwBoot.controlOutputResource[head];
++        const NvU32 fwSor = (pConnectorEvo->or.primary <
++                             ARRAY_LEN(pDispEvo->fwBoot.sorControl)) ?
++            pDispEvo->fwBoot.sorControl[pConnectorEvo->or.primary] : 0;
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++            "DIAG head %u fw: size 0x%08x syncEnd 0x%08x blankEnd 0x%08x "
++            "blankStart 0x%08x clk %u Hz depth %u hpol %u vpol %u "
++            "sor %u owner 0x%x proto %u",
++            head,
++            pDispEvo->fwBoot.rasterSize[head],
++            pDispEvo->fwBoot.rasterSyncEnd[head],
++            pDispEvo->fwBoot.rasterBlankEnd[head],
++            pDispEvo->fwBoot.rasterBlankStart[head],
++            pDispEvo->fwBoot.pixelClockHz[head],
++            DRF_VAL(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _PIXEL_DEPTH, fwCtrl),
++            DRF_VAL(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _HSYNC_POLARITY, fwCtrl),
++            DRF_VAL(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _VSYNC_POLARITY, fwCtrl),
++            pConnectorEvo->or.primary,
++            DRF_VAL(C37D, _SOR_SET_CONTROL, _OWNER_MASK, fwSor),
++            DRF_VAL(C37D, _SOR_SET_CONTROL, _PROTOCOL, fwSor));
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++            "DIAG head %u new: size 0x%08x syncEnd 0x%08x blankEnd 0x%08x "
++            "blankStart 0x%08x clk %u Hz depth %u hpol %u vpol %u "
++            "kmsProto %u yuv420 %u dblscan %u 3d %u",
++            head,
++            DRF_NUM(C57D, _HEAD_SET_RASTER_SIZE, _WIDTH, pTimings->rasterSize.x) |
++            DRF_NUM(C57D, _HEAD_SET_RASTER_SIZE, _HEIGHT, pTimings->rasterSize.y),
++            DRF_NUM(C57D, _HEAD_SET_RASTER_SYNC_END, _X, pTimings->rasterSyncEnd.x) |
++            DRF_NUM(C57D, _HEAD_SET_RASTER_SYNC_END, _Y, pTimings->rasterSyncEnd.y),
++            DRF_NUM(C57D, _HEAD_SET_RASTER_BLANK_END, _X, pTimings->rasterBlankEnd.x) |
++            DRF_NUM(C57D, _HEAD_SET_RASTER_BLANK_END, _Y, pTimings->rasterBlankEnd.y),
++            DRF_NUM(C57D, _HEAD_SET_RASTER_BLANK_START, _X, pTimings->rasterBlankStart.x) |
++            DRF_NUM(C57D, _HEAD_SET_RASTER_BLANK_START, _Y, pTimings->rasterBlankStart.y),
++            pTimings->pixelClock * 1000,
++            nvEvoGetPixelDepthC3(pixelDepth),
++            pTimings->hSyncPol ? 1U : 0U,
++            pTimings->vSyncPol ? 1U : 0U,
++            (NvU32)pTimings->protocol,
++            (NvU32)pTimings->yuv420Mode,
++            (NvU32)pTimings->doubleScan,
++            (NvU32)pTimings->hdmi3D);
++    }
++
+     switch (pTimings->protocol) {
+     case NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A:
+         hwProtocol = NVC37D_SOR_SET_CONTROL_PROTOCOL_SINGLE_TMDS_A;
