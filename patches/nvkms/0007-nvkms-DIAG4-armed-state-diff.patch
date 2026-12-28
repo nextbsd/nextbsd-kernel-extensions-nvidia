@@ -1,0 +1,69 @@
+nvkms: DIAGNOSTIC 4 - armed state changed by each UPDATE (E93, not for merge)
+
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -2459,6 +2459,46 @@ SetLinkHandOffOnDpDdcPartners(NVConnectorEvoRec *pConnectorEvo, NVDispEvoPtr pDi
+     }
+ }
+ 
++/* NextBSD DIAG4: which armed core-channel state does an UPDATE change? */
++static const struct { NvU32 start, end; } diagArmRanges[] = {
++    { 0x0000, 0x0400 },   /* core + SOR */
++    { 0x1000, 0x1400 },   /* windows 0-7 */
++    { 0x2000, 0x2400 },   /* head 0 */
++    { 0x2400, 0x2800 },   /* head 1 */
++};
++#define DIAG_ARM_WORDS ((0x400 + 0x400 + 0x400 + 0x400) / 4)
++static NvU32 diagArmBefore[DIAG_ARM_WORDS];
++static NvU32 diagArmKickoffs;
++
++static void DiagArmSnapshot(const NVDevEvoRec *pDevEvo, NvU32 *buf)
++{
++    const void *pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
++    NvU32 r, o, i = 0;
++    for (r = 0; r < ARRAY_LEN(diagArmRanges); r++) {
++        for (o = diagArmRanges[r].start; o < diagArmRanges[r].end; o += 4) {
++            buf[i++] = (pCoreDma != NULL) ? nvDmaLoadPioMethod(pCoreDma, o) : 0;
++        }
++    }
++}
++
++static void DiagArmDiff(const NVDispEvoRec *pDispEvo)
++{
++    static NvU32 after[DIAG_ARM_WORDS];
++    NvU32 r, o, i = 0, n = 0;
++    DiagArmSnapshot(pDispEvo->pDevEvo, after);
++    for (r = 0; r < ARRAY_LEN(diagArmRanges); r++) {
++        for (o = diagArmRanges[r].start; o < diagArmRanges[r].end; o += 4, i++) {
++            if (diagArmBefore[i] != after[i] && n++ < 80) {
++                nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                             "DIAG4 kickoff %u arm 0x%04x: 0x%08x -> 0x%08x",
++                             diagArmKickoffs, o, diagArmBefore[i], after[i]);
++            }
++        }
++    }
++    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO, "DIAG4 kickoff %u: %u armed words changed",
++                 diagArmKickoffs, n);
++}
++
+ static void
+ KickoffModesetUpdateState(
+     NVDispEvoPtr pDispEvo,
+@@ -2494,9 +2534,16 @@ KickoffModesetUpdateState(
+     }
+ 
+     nvDiagScdc(pDispEvo, "kickoff before");
++    if (diagArmKickoffs < 4) {
++        DiagArmSnapshot(pDevEvo, diagArmBefore);
++    }
+     nvDoIMPUpdateEvo(pDispEvo,
+                      &modesetUpdateState->updateState);
+     nvDiagScdc(pDispEvo, "kickoff after");
++    if (diagArmKickoffs < 4) {
++        DiagArmDiff(pDispEvo);
++        diagArmKickoffs++;
++    }
+ 
+     if (!nvDpyIdListIsEmpty(modesetUpdateState->connectorIds)) {
+         NVConnectorEvoRec *pConnectorEvo;
