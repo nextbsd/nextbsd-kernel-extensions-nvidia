@@ -1,0 +1,52 @@
+nvkms: EXPERIMENT C - display ID armed in its own UPDATE (E93, not for merge)
+
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -2534,11 +2534,14 @@ KickoffModesetUpdateState(
+     }
+ 
+     nvDiagScdc(pDispEvo, "kickoff before");
++    NvU64 diagT0 = nvkms_get_usec();
+     if (diagArmKickoffs < 4) {
+         DiagArmSnapshot(pDevEvo, diagArmBefore);
+     }
+     nvDoIMPUpdateEvo(pDispEvo,
+                      &modesetUpdateState->updateState);
++    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO, "DIAG4 kickoff took %llu us",
++                 (unsigned long long)(nvkms_get_usec() - diagT0));
+     nvDiagScdc(pDispEvo, "kickoff after");
+     if (diagArmKickoffs < 4) {
+         DiagArmDiff(pDispEvo);
+@@ -3112,6 +3115,31 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
+          * it unset, and without it RM doesn't complete the supervisor
+          * sequence of the UPDATE (the core channel stays busy).
+          */
++        /*
++         * EXPERIMENT C: arm the display ID in an UPDATE of its own, before
++         * anything that needs a supervisor, so the modeset's supervisor finds
++         * the head already carrying its display.
++         */
++        {
++            NVEvoUpdateState idUpdate = { };
++            NvU64 t0;
++
++            nvPushEvoSubDevMask(pDevEvo, 1 << pDispEvo->displayOwner);
++            pDevEvo->hal->HeadSetDisplayId(pDevEvo, head,
++                                           pHeadState->activeRmId, &idUpdate);
++            nvPopEvoSubDevMask(pDevEvo);
++            nvDiagScdc(pDispEvo, "EXP-C id update before");
++            DiagArmSnapshot(pDevEvo, diagArmBefore);
++            t0 = nvkms_get_usec();
++            nvEvoUpdateAndKickOff(pDispEvo, TRUE, &idUpdate,
++                                  TRUE /* releaseElv */);
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "EXP-C head %u: display ID 0x%x armed alone in %llu us",
++                         head, pHeadState->activeRmId,
++                         (unsigned long long)(nvkms_get_usec() - t0));
++            nvDiagScdc(pDispEvo, "EXP-C id update after");
++            DiagArmDiff(pDispEvo);
++        }
+         nvPushEvoSubDevMask(pDevEvo, 1 << pDispEvo->displayOwner);
+         pDevEvo->hal->HeadSetDisplayId(pDevEvo, head, pHeadState->activeRmId,
+                                        updateState);
