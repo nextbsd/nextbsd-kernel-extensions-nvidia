@@ -1,0 +1,99 @@
+nvidia-drm: leave the display alone when a probing master goes away
+
+NextBSD (E93, nextbsd/nextbsd#1071). Applied to src/nvidia-drm after the
+FreeBSD port's SUB_PATCHES and tools/nvidia-portpatch.sh.
+
+A display server that opens the card to look at the connectors becomes DRM
+master on open (and NVKMS modeset owner). When it closes the card again,
+nvidia-drm's master_drop disabled every CRTC before releasing ownership,
+which shut down the firmware's boot display, and NVKMS then restored its
+console with a second full modeset. On the ROG Strix G16 that was 1.25 s of
+black, 1.1 s of the console at another mode, then WindowServer's own
+modeset.
+
+Track whether the current master committed anything that reaches a CRTC.
+If it didn't, master_drop only releases NVKMS ownership; NVKMS (built from
+source with patches/nvkms) then skips its console restore too.
+
+diff --git a/src/nvidia-drm/nvidia-drm-drv.c b/src/nvidia-drm/nvidia-drm-drv.c
+index 802e5bc..dde8950 100644
+--- a/src/nvidia-drm/nvidia-drm-drv.c
++++ b/src/nvidia-drm/nvidia-drm-drv.c
+@@ -912,6 +912,10 @@ static int __nv_drm_master_set(struct drm_device *dev,
+         return -EINVAL;
+     }
+ 
++#if defined(__FreeBSD__)
++    nv_dev->masterCommitted = NV_FALSE;
++#endif
++
+     return 0;
+ }
+ 
+@@ -989,6 +993,22 @@ void nv_drm_master_drop(struct drm_device *dev, struct drm_file *file_priv)
+     nv_drm_revoke_modeset_permission(dev, file_priv, 0);
+     nv_drm_revoke_sub_ownership(dev);
+ 
++#if defined(__FreeBSD__)
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): a master that never committed
++     * left the hardware as it found it (the firmware's boot display, or
++     * NVKMS's console). Disabling every CRTC here would shut that display
++     * down for nothing, and NVKMS would then restore its console with a
++     * second modeset: two black gaps at every display server start that
++     * probes the card first. Release ownership only; NVKMS skips the
++     * console restore as well, since this owner committed nothing.
++     */
++    if (!nv_dev->hasFramebufferConsole && !nv_dev->masterCommitted) {
++        nvKms->releaseOwnership(nv_dev->pDevice);
++        return;
++    }
++#endif
++
+     if (!nv_dev->hasFramebufferConsole) {
+         int err;
+ 
+diff --git a/src/nvidia-drm/nvidia-drm-modeset.c b/src/nvidia-drm/nvidia-drm-modeset.c
+index 342821c..cdd5461 100644
+--- a/src/nvidia-drm/nvidia-drm-modeset.c
++++ b/src/nvidia-drm/nvidia-drm-modeset.c
+@@ -747,6 +747,18 @@ int nv_drm_atomic_commit(struct drm_device *dev,
+         goto done;
+     }
+ 
++#if defined(__FreeBSD__)
++    /*
++     * NextBSD (E93): see nv_drm_device::masterCommitted. A client closing
++     * the card can commit a state with no CRTC in it; that changes nothing
++     * on screen.
++     */
++    for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++        nv_dev->masterCommitted = NV_TRUE;
++        break;
++    }
++#endif
++
+     for_each_old_crtc_in_state(state, crtc, crtc_state, i) {
+         struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+         struct nv_drm_crtc_state *nv_new_crtc_state =
+diff --git a/src/nvidia-drm/nvidia-drm-priv.h b/src/nvidia-drm/nvidia-drm-priv.h
+index 88c74a0..1a23aca 100644
+--- a/src/nvidia-drm/nvidia-drm-priv.h
++++ b/src/nvidia-drm/nvidia-drm-priv.h
+@@ -148,6 +148,16 @@ struct nv_drm_device {
+     NvBool subOwnershipGranted;
+     NvBool hasFramebufferConsole;
+ 
++#if defined(__FreeBSD__)
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): the current DRM master has
++     * committed state that reaches a CRTC. A master that only probed
++     * (opened the card, read the connectors, closed it) changed nothing on
++     * screen, so dropping it must not blank the display.
++     */
++    NvBool masterCommitted;
++#endif
++
+     struct drm_property *nv_out_fence_property;
+     struct drm_property *nv_input_colorspace_property;
+ 

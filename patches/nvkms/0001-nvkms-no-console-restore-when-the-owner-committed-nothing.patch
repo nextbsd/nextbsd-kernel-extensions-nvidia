@@ -1,0 +1,100 @@
+nvkms: no console restore when the modeset owner committed nothing
+
+NextBSD (E93, nextbsd/nextbsd#1071). Applied to NVIDIA's open NVKMS source
+(open-gpu-kernel-modules at the driver's tag), which this repository builds
+into nv-modeset-kernel.o instead of using the prebuilt object.
+
+ReleaseModesetOwnership() restored the console unconditionally: a full
+modeset (head shutdown, then the console mode) even when the owner never
+touched the hardware, as when a display server opens the card, probes the
+connectors and closes it. Track whether the owner committed a modeset or a
+flip since it grabbed ownership, and restore the console only if it did.
+
+diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
+index 8a22ec9..83996b5 100644
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -1124,6 +1124,14 @@ typedef struct _NVEvoDevRec {
+      * functions that use it.
+      */
+     NvBool              skipConsoleRestore       : 1;
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): the current modeset owner has
++     * committed a modeset or flip since it grabbed ownership. An owner
++     * that only looked (a display server probing connectors, then closing
++     * the device) leaves the hardware as it found it, so releasing its
++     * ownership needs no console restore modeset.
++     */
++    NvBool              ownerTouchedHw           : 1;
+     /*
+      * Indicates that hotplug events that occur while NVKMS is the modeset owner
+      * should trigger console restore modesets.
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index 4218013..d7850d7 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -4088,6 +4088,11 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+ 
+     pDevEvo->modesetOwnerOrSubOwnerChanged = FALSE;
+ 
++    /* NextBSD (E93): see NVDevEvoRec::ownerTouchedHw. */
++    if (pOpenDev != pDevEvo->pNvKmsOpenDev) {
++        pDevEvo->ownerTouchedHw = TRUE;
++    }
++
+     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+         /*
+          * In case of successful commit, update current attribute values and
+diff --git a/src/nvidia-modeset/src/nvkms.c b/src/nvidia-modeset/src/nvkms.c
+index 865fbf0..af33fb8 100644
+--- a/src/nvidia-modeset/src/nvkms.c
++++ b/src/nvidia-modeset/src/nvkms.c
+@@ -958,6 +958,7 @@ static NvBool GrabModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
+ 
+     pDevEvo->modesetOwner = pOpenDev;
+     pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
++    pDevEvo->ownerTouchedHw = FALSE;
+ 
+     AssignFullNvKmsPermissions(pOpenDev);
+     return TRUE;
+@@ -1128,7 +1129,17 @@ static NvBool ReleaseModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
+     pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
+     pDevEvo->handleConsoleHotplugs = TRUE;
+ 
+-    RestoreConsole(pDevEvo);
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): if the owner never committed
++     * anything, the screen still shows what it showed before the grab
++     * (the firmware's boot display, or NVKMS's own console). Restoring the
++     * console would be a full modeset of a display that needs none: the
++     * head is shut down and brought back up, and the display goes black
++     * while it locks again.
++     */
++    if (pDevEvo->ownerTouchedHw) {
++        RestoreConsole(pDevEvo);
++    }
+     RevokePermissionsInternal(NVBIT(NV_KMS_PERMISSIONS_TYPE_FLIPPING) |
+                               NVBIT(NV_KMS_PERMISSIONS_TYPE_MODESET) |
+                               NVBIT(NV_KMS_PERMISSIONS_TYPE_SUB_OWNER),
+@@ -2674,10 +2685,17 @@ static NvBool Flip(struct NvKmsPerOpen *pOpen,
+         return FALSE;
+     }
+ 
+-    return nvHsIoctlFlip(pDevEvo, pOpenDev,
+-                         pFlipHead, numFlipHeads,
+-                         pRequest->commit,
+-                         &pParams->reply);
++    {
++        NvBool ret = nvHsIoctlFlip(pDevEvo, pOpenDev,
++                                   pFlipHead, numFlipHeads,
++                                   pRequest->commit,
++                                   &pParams->reply);
++        /* NextBSD (E93): see NVDevEvoRec::ownerTouchedHw. */
++        if (ret && pRequest->commit && numFlipHeads != 0) {
++            pDevEvo->ownerTouchedHw = TRUE;
++        }
++        return ret;
++    }
+ }
+ 
+ 

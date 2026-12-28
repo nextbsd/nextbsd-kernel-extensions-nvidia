@@ -240,6 +240,75 @@ jobs:
           # graphics/nvidia-drm-kmod/Makefile.common).
           chmod +x nbkm-tools/tools/nvidia-portpatch.sh
           NVPP_DRM=1 nbkm-tools/tools/nvidia-portpatch.sh "${WRKSRC}" nvidia
+          # NextBSD's own patches (patches/nextbsd), on top of the port's
+          # edits, in order. Paths are src/-relative with a/ b/ prefixes, so
+          # -p1 from WRKSRC. A patch that doesn't apply fails the build.
+          for p in nbkm-tools/patches/nextbsd/*.patch; do
+            [ -e "$p" ] || continue
+            echo "applying NextBSD patch $(basename "$p")"
+            patch --forward --batch -E -p1 -d "${WRKSRC}" < "$p"
+          done
+
+      # NVKMS (nv-modeset-kernel.o) from NVIDIA's open source instead of the
+      # prebuilt object in the FreeBSD tarball (nextbsd/nextbsd#1071). NVIDIA
+      # publishes the same NVKMS source in open-gpu-kernel-modules; at the
+      # driver's own tag it is the code the prebuilt object is built from and
+      # talks the same RM API to nvidia.ko (nv-kernel.o stays prebuilt). The
+      # object is OS-independent: it only calls the nvkms_* functions that
+      # nvidia-modeset-freebsd.c provides. Building it lets NextBSD patch
+      # NVKMS (patches/nvkms) for the E93 boot display handoff.
+      - name: Build NVKMS from NVIDIA's open source (nv-modeset-kernel.o)
+        run: |
+          set -eu
+          V="${NVIDIA_DISTVERSION}"
+          WRKSRC="/tmp/nvw/NVIDIA-FreeBSD-x86_64-${V}"
+          O=/tmp/ogkm
+          mkdir -p "$O"
+          curl -fLo /tmp/ogkm.tar.gz \
+            "https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/${V}.tar.gz"
+          tar -C "$O" --strip-components=1 -xzf /tmp/ogkm.tar.gz \
+            "open-gpu-kernel-modules-${V}/utils.mk" \
+            "open-gpu-kernel-modules-${V}/version.mk" \
+            "open-gpu-kernel-modules-${V}/nv-compiler.sh" \
+            "open-gpu-kernel-modules-${V}/src/common" \
+            "open-gpu-kernel-modules-${V}/src/nvidia-modeset" \
+            "open-gpu-kernel-modules-${V}/src/nvidia/arch/nvalloc/unix/include"
+          # The open tree must be the same driver release as the tarball.
+          OV=$(sed -n 's/^NVIDIA_VERSION *= *//p' "$O/version.mk")
+          [ "$OV" = "$V" ] || { echo "FAIL: open-gpu-kernel-modules tag is $OV, driver is $V" >&2; exit 1; }
+          for p in nbkm-tools/patches/nvkms/*.patch; do
+            [ -e "$p" ] || continue
+            echo "applying NVKMS patch $(basename "$p")"
+            patch --forward --batch -E -p1 -d "$O" < "$p"
+          done
+          # Freestanding kernel code: clang's own stddef/stdint/stdbool, no
+          # sysroot. TARGET_OS=FreeBSD picks utils.mk's FreeBSD linker
+          # emulation for the embedded shader objects.
+          LLVM="${CROSS_BINDIR}"
+          make -C "$O/src/nvidia-modeset" -j"$(nproc)" \
+            TARGET_OS=FreeBSD TARGET_ARCH=x86_64 \
+            CC="$LLVM/clang -target x86_64-unknown-freebsd15.2" \
+            CXX="$LLVM/clang++ -target x86_64-unknown-freebsd15.2" \
+            LD="$LLVM/ld.lld" OBJCOPY="$LLVM/llvm-objcopy" \
+            NV_VERBOSE=1
+          NEW="$O/src/nvidia-modeset/_out/FreeBSD_x86_64/nv-modeset-kernel.o"
+          PRE="$WRKSRC/src/nvidia-modeset/nv-modeset-kernel.o"
+          test -s "$NEW"
+          # Same interface as the prebuilt object: every symbol nvidia-modeset
+          # (nvidia-modeset-freebsd.c) needs is defined, and nothing new is
+          # needed from the kernel or nvidia.ko beyond the C library helpers
+          # the compiler emits.
+          NM="$LLVM/llvm-nm"
+          "$NM" -g --defined-only "$PRE" | awk '{print $3}' | sort -u > /tmp/nvkms-pre-def
+          "$NM" -g --defined-only "$NEW" | awk '{print $3}' | sort -u > /tmp/nvkms-new-def
+          "$NM" -u "$PRE" | awk '{print $2}' | sort -u > /tmp/nvkms-pre-undef
+          "$NM" -u "$NEW" | awk '{print $2}' | sort -u > /tmp/nvkms-new-undef
+          MISSING=$(comm -23 /tmp/nvkms-pre-def /tmp/nvkms-new-def)
+          [ -z "$MISSING" ] || { echo "FAIL: open NVKMS lacks exports: $MISSING" >&2; exit 1; }
+          EXTRA=$(comm -13 /tmp/nvkms-pre-undef /tmp/nvkms-new-undef | grep -vx 'memcpy\|memset\|memmove\|memcmp' || true)
+          [ -z "$EXTRA" ] || { echo "FAIL: open NVKMS needs new symbols: $EXTRA" >&2; exit 1; }
+          cp "$NEW" "$PRE"
+          echo "nv-modeset-kernel.o: built from open-gpu-kernel-modules ${V} ($(ls nbkm-tools/patches/nvkms/*.patch 2>/dev/null | wc -l) NextBSD patches)"
 
       - name: Build nvidia.ko + nvidia-modeset.ko against the kernel SDK
         run: |
