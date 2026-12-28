@@ -1,0 +1,161 @@
+nvkms: DIAGNOSTIC 2 - timestamped modeset steps and sink SCDC status (E93, not for merge)
+
+diff --git a/src/nvidia-modeset/src/nvkms-hdmi.c b/src/nvidia-modeset/src/nvkms-hdmi.c
+--- a/src/nvidia-modeset/src/nvkms-hdmi.c
++++ b/src/nvidia-modeset/src/nvkms-hdmi.c
+@@ -288,6 +288,7 @@ void nvSendHdmiCapsToRm(NVDpyEvoPtr pDpyEvo)
+         return;
+     }
+ 
++    nvDiagScdc(pDispEvo, "sinkCapsToRm");
+     params.subDeviceInstance    = pDispEvo->displayOwner;
+     params.displayId            = nvDpyEvoGetConnectorId(pDpyEvo);
+     params.caps = 0;
+@@ -353,6 +354,44 @@ void nvSendHdmiCapsToRm(NVDpyEvoPtr pDpyEvo)
+  * such as audio engine.
+  */
+ 
++
++/* NextBSD DIAGNOSTIC (E93, not for merge): the sink's own link status. */
++void nvDiagScdc(const NVDispEvoRec *pDispEvo, const char *where)
++{
++    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
++    NVDpyEvoPtr pDpyEvo;
++    static const NvU32 offs[3] = {
++        NV0073_CTRL_CMD_SPECIFIC_GET_HDMI_SCDC_DATA_OFFSET_STATUS_FLAGS_0,
++        NV0073_CTRL_CMD_SPECIFIC_GET_HDMI_SCDC_DATA_OFFSET_SCRAMBLER_STATUS,
++        NV0073_CTRL_CMD_SPECIFIC_GET_HDMI_SCDC_DATA_OFFSET_TMDS_CONFIGURATION,
++    };
++
++    FOR_ALL_EVO_DPYS(pDpyEvo, pDispEvo->connectedDisplays, pDispEvo) {
++        NvU32 v[3] = { 0xffff, 0xffff, 0xffff };
++        NvU32 i;
++
++        if (!nvDpyIsHdmiEvo(pDpyEvo)) {
++            continue;
++        }
++        for (i = 0; i < 3; i++) {
++            NV0073_CTRL_SPECIFIC_GET_HDMI_SCDC_DATA_PARAMS p;
++            nvkms_memset(&p, 0, sizeof(p));
++            p.subDeviceInstance = pDispEvo->displayOwner;
++            p.displayId = nvDpyEvoGetConnectorId(pDpyEvo);
++            p.offset = offs[i];
++            if (nvRmApiControl(nvEvoGlobal.clientHandle,
++                               pDevEvo->displayCommonHandle,
++                               NV0073_CTRL_CMD_SPECIFIC_GET_HDMI_SCDC_DATA,
++                               &p, sizeof(p)) == NVOS_STATUS_SUCCESS) {
++                v[i] = p.data;
++            }
++        }
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "DIAG2 %llu us %s: scdc status 0x%x scrambler 0x%x tmds 0x%x",
++                     (unsigned long long)nvkms_get_usec(), where, v[0], v[1], v[2]);
++    }
++}
++
+ static void HdmiSendEnable(NVDpyEvoPtr pDpyEvo, NvBool hdmiEnable)
+ {
+     NV0073_CTRL_SPECIFIC_SET_HDMI_ENABLE_PARAMS params = { 0 };
+@@ -364,11 +403,13 @@ static void HdmiSendEnable(NVDpyEvoPtr pDpyEvo, NvBool hdmiEnable)
+     params.displayId            = nvDpyEvoGetConnectorId(pDpyEvo);
+     params.enable               = hdmiEnable;
+ 
++    nvDiagScdc(pDispEvo, hdmiEnable ? "hdmiEnable(1) before" : "hdmiEnable(0) before");
+     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                          pDevEvo->displayCommonHandle,
+                          NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE,
+                          &params,
+                          sizeof(params));
++    nvDiagScdc(pDispEvo, "hdmiEnable after");
+ 
+     if (ret != NVOS_STATUS_SUCCESS) {
+         nvAssert(!"NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE failed");
+@@ -1183,6 +1224,7 @@ void nvHdmiDpEnableDisableAudio(const NVDispEvoRec *pDispEvo,
+                                 const NvU32 head, const NvBool enable)
+ {
+     const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
++    nvDiagScdc(pDispEvo, enable ? "audio enable" : "audio disable");
+     NVConnectorEvoRec *pConnectorEvo = pHeadState->pConnectorEvo;
+     const NvU32 deviceEntry = GetAudioDeviceEntry(pDispEvo, head);
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-dpy.c b/src/nvidia-modeset/src/nvkms-dpy.c
+--- a/src/nvidia-modeset/src/nvkms-dpy.c
++++ b/src/nvidia-modeset/src/nvkms-dpy.c
+@@ -2866,9 +2866,11 @@ void ScheduleSDRTransitionTimer(NVDpyEvoRec *pDpyEvo)
+                           2000000 /* 2 seconds */);
+ }
+ 
++void nvDiagScdc(const NVDispEvoRec *pDispEvo, const char *where);
+ void nvUpdateInfoFrames(NVDpyEvoRec *pDpyEvo)
+ {
+     NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
++    nvDiagScdc(pDispEvo, "infoframes");
+     const NVDispApiHeadStateEvoRec *pApiHeadState;
+     const NVDispHeadStateEvoRec *pHeadState;
+     NvU32 head;
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -2726,6 +2726,9 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
+     const NvU32 sd = pDispEvo->displayOwner;
+     NVDispHeadStateEvoPtr pHeadState = &pDispEvo->headState[head];
+ 
++    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO, "DIAG2 %llu us head %u shutdown (%s)",
++                 (unsigned long long)nvkms_get_usec(), head,
++                 (pDispEvo->fwBoot.adoptHeadsMask & NVBIT(head)) ? "adopt, kept lit" : "DETACH");
+     if (pDispEvo->fwBoot.adoptHeadsMask & NVBIT(head)) {
+         /*
+          * NextBSD (E93): the head is taken over from the firmware in place
+@@ -4200,6 +4203,26 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+         nvPreallocGet(pDevEvo, PREALLOC_TYPE_MODE_SET_WORK_AREA,
+                       sizeof(*pWorkArea));
+ 
++    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
++        NvU32 ah;
++        for (ah = 0; ah < pDevEvo->numApiHeads; ah++) {
++            const struct NvKmsSetModeOneHeadRequest *r =
++                &pRequest->disp[dispIndex].head[ah];
++            if ((pRequest->requestedDispsBitMask & NVBIT(dispIndex)) == 0 ||
++                (pRequest->disp[dispIndex].requestedHeadsBitMask & NVBIT(ah)) == 0) {
++                continue;
++            }
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "DIAG2 %llu us setmode start: apiHead %u dpys 0x%x clk %llu bpcSpec %d bpc %d test %d",
++                         (unsigned long long)nvkms_get_usec(), ah,
++                         nvDpyIdListToNvU32(r->dpyIdList),
++                         (unsigned long long)r->mode.timings.pixelClockHz,
++                         r->colorBpcSpecified, r->colorBpc,
++                         pRequest->commit ? 0 : 1);
++        }
++        nvDiagScdc(pDispEvo, "setmode start");
++    }
++
+     nvkms_memset(pProposed, 0, sizeof(*pProposed));
+     nvkms_memset(pWorkArea, 0, sizeof(*pWorkArea));
+ 
+@@ -4368,6 +4391,13 @@ done:
+ 
+     nvPreallocRelease(pDevEvo, PREALLOC_TYPE_MODE_SET_WORK_AREA);
+     nvPreallocRelease(pDevEvo, PREALLOC_TYPE_PROPOSED_MODESET_HW_STATE);
++    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "DIAG2 %llu us setmode end ret %d committed %d",
++                     (unsigned long long)nvkms_get_usec(), ret, committed);
++        nvDiagScdc(pDispEvo, "setmode end");
++    }
++
+     return ret;
+ }
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-event.c b/src/nvidia-modeset/src/nvkms-event.c
+--- a/src/nvidia-modeset/src/nvkms-event.c
++++ b/src/nvidia-modeset/src/nvkms-event.c
+@@ -62,6 +62,8 @@ nvHandleHotplugEventDeferredWork(void *dataPtr, NvU32 dataU32)
+     NVDpyIdList connectedDisplays;
+     NVDpyEvoPtr pDpyEvo;
+     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO, "DIAG2 %llu us hotplug event",
++                 (unsigned long long)nvkms_get_usec());
+ 
+     if (!pDevEvo->displaylessHw) {
+         // Get the hotplug state.
