@@ -1,0 +1,814 @@
+diff --git a/src/nvidia-modeset/include/nvkms-dma.h b/src/nvidia-modeset/include/nvkms-dma.h
+index 26f5e06..f3470c3 100644
+--- a/nvidia-modeset/include/nvkms-dma.h
++++ b/nvidia-modeset/include/nvkms-dma.h
+@@ -109,11 +109,23 @@ static inline NvBool nvDmaSubDevMaskMatchesCurrent(
+            (pChannel->pb.currentSubDevMask & allSubDevices);
+ }
+ 
++/* NextBSD (E93) bisect filter: see nvkms-evo.c. */
++extern NvU32 nbsdFilterActive;
++extern NvU32 nbsdFilterMethod;
++extern void *nbsdFilterChannel;
++NvU32 nbsdFilterData(NvU32 method, NvU32 data);
++
+ static inline void nvDmaSetEvoMethodData(
+     NVEvoChannelPtr pChannel,
+     const NvU32 data)
+ {
+-    *(pChannel->pb.buffer) = data;
++    NvU32 d = data;
++    if (nbsdFilterActive && nbsdFilterChannel == (void *)pChannel &&
++        nbsdFilterMethod != 0xffffffff) {
++        d = nbsdFilterData(nbsdFilterMethod, data);
++        nbsdFilterMethod += 4;
++    }
++    *(pChannel->pb.buffer) = d;
+     pChannel->pb.buffer++;
+ }
+ 
+@@ -260,10 +272,12 @@ static inline void nvDmaSetStartEvoMethod(
+         nvEvoMakeRoom(pChannel, countPlusHeader);
+     }
+ 
++    nbsdFilterMethod = 0xffffffff;
+     nvDmaSetEvoMethodData(pChannel,
+         DRF_DEF(_UDISP, _DMA, _OPCODE,        _METHOD) |
+         DRF_NUM(_UDISP, _DMA, _METHOD_COUNT,  count) |
+         DRF_NUM(_UDISP, _DMA, _METHOD_OFFSET, methodDwords));
++    nbsdFilterMethod = method;
+ 
+     p->fifo_free_count -= countPlusHeader;
+ }
+diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
+index 8a22ec9..ec980c3 100644
+--- a/nvidia-modeset/include/nvkms-types.h
++++ b/nvidia-modeset/include/nvkms-types.h
+@@ -1124,6 +1124,14 @@ typedef struct _NVEvoDevRec {
+      * functions that use it.
+      */
+     NvBool              skipConsoleRestore       : 1;
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): the current modeset owner has
++     * committed a modeset or flip since it grabbed ownership. An owner
++     * that only looked (a display server probing connectors, then closing
++     * the device) leaves the hardware as it found it, so releasing its
++     * ownership needs no console restore modeset.
++     */
++    NvBool              ownerTouchedHw           : 1;
+     /*
+      * Indicates that hotplug events that occur while NVKMS is the modeset owner
+      * should trigger console restore modesets.
+@@ -1981,6 +1989,14 @@ typedef struct _NVDispEvoRec {
+ 
+     NVDpyIdList vbiosDpyConfig[NVKMS_MAX_HEADS_PER_DISP];
+ 
++    /* NextBSD (E93): hardware heads the firmware lit, not yet modeset. */
++    NvU32 bootHeadsMask;
++    /* NextBSD (E93) adopt experiment: the firmware's armed state. */
++    NvU32 adoptHeadsMask;
++    NvBool nbsdFwValid;
++    NvU32 nbsdFwWinOwner[32];
++    NvU32 nbsdFwRaster[NVKMS_MAX_HEADS_PER_DISP][5];
++
+     NvU32             isoBandwidthKBPS;
+     NvU32             dramFloorKBPS;
+ 
+diff --git a/src/nvidia-modeset/include/nvkms-utils.h b/src/nvidia-modeset/include/nvkms-utils.h
+index 1d7db5f..686fdf6 100644
+--- a/nvidia-modeset/include/nvkms-utils.h
++++ b/nvidia-modeset/include/nvkms-utils.h
+@@ -220,6 +220,13 @@ void nvEvoLogDisp(const NVDispEvoRec *pDispEvo, NVEvoLogType logType,
+ void nvEvoLog(NVEvoLogType logType, const char *fmt, ...)
+     __attribute__((format (printf, 2, 3)));
+ 
++/* NextBSD (E93, nextbsd/nextbsd#1071): boot display handoff trace. */
++struct _NVEvoDevRec;
++void nbsdDumpCoreState(struct _NVEvoDevRec *pDevEvo, const char *tag);
++#define NBSD_TRACE(fmt, ...) \
++    nvEvoLog(EVO_LOG_INFO, "nbsd-trace t=%llu " fmt, \
++             (unsigned long long)nvkms_get_usec(), ##__VA_ARGS__)
++
+ 
+ 
+ #if defined(DEBUG)
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi.c b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+index a607f17..6368a38 100644
+--- a/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -997,6 +997,7 @@ static NvBool GrabOwnership(struct NvKmsKapiDevice *device)
+     }
+ 
+     paramsGrab.request.deviceHandle = device->hKmsDevice;
++    NBSD_TRACE("kapi grab ownership");
+ 
+     return nvkms_ioctl_from_kapi(device->pKmsOpen,
+                                  NVKMS_IOCTL_GRAB_OWNERSHIP,
+@@ -1013,6 +1014,7 @@ static void ReleaseOwnership(struct NvKmsKapiDevice *device)
+     }
+ 
+     paramsRelease.request.deviceHandle = device->hKmsDevice;
++    NBSD_TRACE("kapi release ownership");
+ 
+     nvkms_ioctl_from_kapi(device->pKmsOpen,
+                           NVKMS_IOCTL_RELEASE_OWNERSHIP,
+@@ -3769,6 +3771,28 @@ static NvBool ApplyModeSetConfig(
+         }
+     }
+ 
++
++    {
++        static int nbsdCalls;
++        if (nbsdCalls++ < 40) {
++            for (head = 0; head < ARRAY_LEN(requestedConfig->headRequestedConfig); head++) {
++                const struct NvKmsKapiHeadRequestedConfig *h =
++                    &requestedConfig->headRequestedConfig[head];
++                if ((requestedConfig->headsMask & (1 << head)) == 0x0) {
++                    continue;
++                }
++                NBSD_TRACE("kapi apply: head %u commit %d path %s flags a%d d%d m%d h%d c%d "
++                           "active %d ndpy %u mode %ux%u",
++                           head, commit, bRequiredModeset ? "SETMODE" : "FLIP",
++                           h->flags.activeChanged, h->flags.displaysChanged,
++                           h->flags.modeChanged, h->flags.hdrInfoFrameChanged,
++                           h->flags.colorimetryChanged,
++                           h->modeSetConfig.bActive, h->modeSetConfig.numDisplays,
++                           h->modeSetConfig.mode.timings.hVisible,
++                           h->modeSetConfig.mode.timings.vVisible);
++            }
++        }
++    }
+     if (bRequiredModeset) {
+         return KmsSetMode(device, requestedConfig, replyConfig, commit);
+     }
+diff --git a/src/nvidia-modeset/src/nvkms-console-restore.c b/src/nvidia-modeset/src/nvkms-console-restore.c
+index 0c6cc5b..f7f4a79 100644
+--- a/nvidia-modeset/src/nvkms-console-restore.c
++++ b/nvidia-modeset/src/nvkms-console-restore.c
+@@ -776,6 +776,9 @@ NvBool nvEvoRestoreConsole(NVDevEvoPtr pDevEvo, const NvBool allowMST)
+      * allocation/reallocation failure then do nothing and return
+      * early.
+      */
++
++    NBSD_TRACE("restore console: begin (skip %d, owner %p)",
++               pDevEvo->skipConsoleRestore, (void *)pDevEvo->modesetOwner);
+     if (pDevEvo->displayHandle == 0x0) {
+         goto done;
+     }
+@@ -965,6 +968,7 @@ NvBool nvEvoRestoreConsole(NVDevEvoPtr pDevEvo, const NvBool allowMST)
+     nvPreallocRelease(pDevEvo, PREALLOC_TYPE_RESTORE_CONSOLE_SET_MODE);
+ 
+ done:
++    NBSD_TRACE("restore console: end ret %d", ret);
+     nvkms_free_timer(pDevEvo->consoleRestoreTimer);
+     pDevEvo->consoleRestoreTimer = NULL;
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-dma.c b/src/nvidia-modeset/src/nvkms-dma.c
+index a6c0b57..ffe8382 100644
+--- a/nvidia-modeset/src/nvkms-dma.c
++++ b/nvidia-modeset/src/nvkms-dma.c
+@@ -263,6 +263,7 @@ static NvBool EvoCheckNotifier(const NVDispEvoRec *pDispEvo,
+             nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                          "Lost display notification (%d:0x%08x); "
+                          "continuing.", sd, val);
++            NBSD_TRACE("lost notifier offset %u bits %u:%u", offset, done_extent_bit, done_base_bit);
+             EvoWriteNotifier(pNotifier, done_value << done_base_bit);
+             return TRUE;
+         }
+diff --git a/src/nvidia-modeset/src/nvkms-evo.c b/src/nvidia-modeset/src/nvkms-evo.c
+index 9c14aad..4ab35f4 100644
+--- a/nvidia-modeset/src/nvkms-evo.c
++++ b/nvidia-modeset/src/nvkms-evo.c
+@@ -39,6 +39,7 @@
+ #include "nvkms-flip.h"
+ #include "nvkms-hw-flip.h"
+ #include "nvkms-dma.h"
++#include <class/clc37d.h>
+ #include "nvkms-framelock.h"
+ #include "nvkms-utils.h"
+ #include "nvkms-lut.h"
+@@ -5267,6 +5268,8 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
+         return TRUE;
+     }
+ 
++    NBSD_TRACE("core channel alloc: begin");
++
+     if (!AllocEvoSubDevs(pDevEvo)) {
+         goto failed;
+     }
+@@ -5286,11 +5289,17 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
+     if (!nvRmGetVTFBInfo(pDevEvo)) {
+         goto failed;
+     }
++    NBSD_TRACE("vtfb: base 0x%llx size 0x%llx %ux%u pitch %u depth %u",
++               (unsigned long long)pDevEvo->vtFbInfo.baseAddress,
++               (unsigned long long)pDevEvo->vtFbInfo.size,
++               pDevEvo->vtFbInfo.width, pDevEvo->vtFbInfo.height,
++               pDevEvo->vtFbInfo.pitch, pDevEvo->vtFbInfo.depth);
+ 
+     if (!nvRmVTSwitch(pDevEvo,
+                       NV0080_CTRL_OS_UNIX_VT_SWITCH_CMD_SAVE_VT_STATE)) {
+         goto failed;
+     }
++    NBSD_TRACE("SAVE_VT_STATE done");
+ 
+     /* Evo object (parent of all other NV50 display stuff) */
+     nvAssert(nvRmEvoClassListCheck(pDevEvo, pDevEvo->dispClass));
+@@ -5324,6 +5333,7 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
+         nvkms_memcpy(pDevEvo->capsBits, capsParams.capsTbl,
+                      sizeof(pDevEvo->capsBits));
+ 
++        NBSD_TRACE("disp object 0x%x allocated", pDevEvo->dispClass);
+         // Evo core channel. Allocated once, shared per GPU
+         if (bFailCoreChannelSetup || !nvRMSetupEvoCoreChannel(pDevEvo)) {
+             nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+@@ -5331,6 +5341,8 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
+             goto failed;
+         }
+ 
++
++    NBSD_TRACE("core channel set up");
+         pDevEvo->coreInitMethodsPending = TRUE;
+     }
+ 
+@@ -5398,6 +5410,19 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
+         nvRmRegisterBacklight(pDispEvo);
+     }
+ 
++    {
++        NVDispEvoPtr pTD; NvU32 td;
++        FOR_ALL_EVO_DISPLAYS(pTD, td, pDevEvo) {
++            for (NvU32 h = 0; h < pDevEvo->numHeads; h++) {
++                NBSD_TRACE("core channel alloc: end; head %u vbiosDpy 0x%x active %d",
++                           h, nvDpyIdToNvU32(nvNextDpyIdInDpyIdListUnsorted(
++                               nvInvalidDpyId(), pTD->vbiosDpyConfig[h])),
++                           nvHeadIsActive(pTD, h));
++            }
++        }
++    }
++    nbsdDumpCoreState(pDevEvo, "alloc");
++    { extern void nbsdSnapshotFw(NVDevEvoPtr); nbsdSnapshotFw(pDevEvo); }
+     // Allow GC6 if no heads are active.
+     if (nvAllHeadsInactive(pDevEvo)) {
+         if (!nvRmSetGc6Allowed(pDevEvo, TRUE)) {
+@@ -9880,3 +9905,119 @@ NvBool nvEvoIsConsoleActive(const NVDevEvoRec *pDevEvo)
+     return FALSE;
+ }
+ 
++
++
++/* NextBSD (E93) diagnostic: dump the core channel's state cache. */
++static void nbsdDumpRange(NVDevEvoPtr pDevEvo, const void *pCoreDma,
++                          const char *tag, NvU32 start, NvU32 end)
++{
++    for (NvU32 off = start; off < end; off += 16) {
++        NvU32 v[4];
++        NvBool any = FALSE;
++        for (int i = 0; i < 4; i++) {
++            v[i] = nvDmaLoadPioMethod(pCoreDma, off + i * 4);
++            if (v[i] != 0) any = TRUE;
++        }
++        if (any) {
++            NBSD_TRACE("dump %s %04x: %08x %08x %08x %08x", tag, off,
++                       v[0], v[1], v[2], v[3]);
++        }
++    }
++}
++
++void nbsdDumpCoreState(NVDevEvoPtr pDevEvo, const char *tag)
++{
++    const void *pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
++    if (pCoreDma == NULL) {
++        return;
++    }
++    if (tag[0] == 'a' && tag[1] == 'l') {
++        NVDispEvoPtr pD = pDevEvo->pDispEvo[0];
++        for (NvU32 w = 0; w < pDevEvo->numWindows && w < 32; w++) {
++            pD->nbsdFwWinOwner[w] = DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER,
++                nvDmaLoadPioMethod(pCoreDma, NVC37D_WINDOW_SET_CONTROL(w)));
++        }
++        for (NvU32 h = 0; h < pDevEvo->numHeads; h++) {
++            pD->nbsdFwRaster[h][0] = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_SIZE(h));
++            pD->nbsdFwRaster[h][1] = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_SYNC_END(h));
++            pD->nbsdFwRaster[h][2] = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_BLANK_END(h));
++            pD->nbsdFwRaster[h][3] = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_BLANK_START(h));
++            pD->nbsdFwRaster[h][4] = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_PIXEL_CLOCK_FREQUENCY(h)) & 0x7fffffff;
++        }
++        pD->nbsdFwValid = TRUE;
++    }
++    nbsdDumpRange(pDevEvo, pCoreDma, tag, 0x0200, 0x0400); /* SOR/WINDOW ctrl */
++    nbsdDumpRange(pDevEvo, pCoreDma, tag, 0x1000, 0x1100); /* windows 0,1 */
++    nbsdDumpRange(pDevEvo, pCoreDma, tag, 0x2000, 0x2400); /* head 0 */
++}
++
++
++/*
++ * NextBSD (E93) bisect filter. While nbsdFilterActive, core channel method
++ * data in the groups of NBSD_FILTER_GROUPS is replaced by the firmware's
++ * value from the state snapshot taken at core channel allocation.
++ */
++#ifndef NBSD_FILTER_GROUPS
++#define NBSD_FILTER_GROUPS 0xff
++#endif
++NvU32 nbsdFilterActive;
++NvU32 nbsdFilterMethod = 0xffffffff;
++void *nbsdFilterChannel;
++static NvU32 nbsdFwState[0x4000 / 4];
++static NvBool nbsdFwStateValid;
++static NvU32 nbsdFilterHits;
++
++static int nbsdGroupOf(NvU32 m)
++{
++    if (m == 0x2030)
++        return 0; /* head usage bounds */
++    if (m == 0x1004 || m == 0x1084)
++        return 5; /* window format usage bounds */
++    if (m == 0x1010 || m == 0x1090)
++        return 6; /* window usage bounds */
++    if (m >= 0x2240 && m < 0x22a0)
++        return 1; /* OCSC / OLUT */
++    if (m == 0x2018 || (m >= 0x2080 && m < 0x20a0))
++        return 2; /* dither, cursor */
++    if (m >= 0x2000 && m < 0x2400)
++        return 3; /* the rest of head 0 */
++    if (m >= 0x1000 && m < 0x1100)
++        return 4; /* the rest of windows 0, 1 */
++    return -1;
++}
++
++NvU32 nbsdFilterData(NvU32 method, NvU32 data)
++{
++    int g = nbsdGroupOf(method);
++    if (!nbsdFwStateValid || g < 0 || !(NBSD_FILTER_GROUPS & (1u << g)) ||
++        method >= sizeof(nbsdFwState)) {
++        return data;
++    }
++    if (nbsdFwState[method / 4] == 0xbadf5040) {
++        return data;
++    }
++    if (method == 0x1010) {
++        /* experiment: firmware bounds, but NVKMS's MAX_PIXELS_FETCHED_PER_LINE */
++        NvU32 fw = nbsdFwState[method / 4];
++        NvU32 v = (fw & ~0x7fffu) | (data & 0x7fffu);
++        NBSD_TRACE("filter 1010: %08x -> %08x (fw %08x, NVKMS pixel count)", data, v, fw);
++        return v;
++    }
++    if (data != nbsdFwState[method / 4] && nbsdFilterHits++ < 64) {
++        NBSD_TRACE("filter %04x: %08x -> fw %08x (group %d)", method, data,
++                   nbsdFwState[method / 4], g);
++    }
++    return nbsdFwState[method / 4];
++}
++
++void nbsdSnapshotFw(NVDevEvoPtr pDevEvo)
++{
++    const void *pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
++    if (pCoreDma == NULL) return;
++    for (NvU32 o = 0; o < sizeof(nbsdFwState); o += 4) {
++        nbsdFwState[o / 4] = nvDmaLoadPioMethod(pCoreDma, o);
++    }
++    nbsdFwStateValid = TRUE;
++    nbsdFilterChannel = pDevEvo->core;
++    NBSD_TRACE("filter: firmware state saved, groups 0x%x", NBSD_FILTER_GROUPS);
++}
+diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-evo3.c
+index 13c5b1f..14550f7 100644
+--- a/nvidia-modeset/src/nvkms-evo3.c
++++ b/nvidia-modeset/src/nvkms-evo3.c
+@@ -1249,6 +1249,27 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+     /* Bind each window to a head.  On GV100, there is a fixed mapping. */
+     for (win = 0; win < pDevEvo->numWindows; win++) {
+         NvU32 head = GetWindowOwnerHead(pDevEvo, win);
++        /*
++         * NextBSD (E93) adopt experiment: a window can't change owner while
++         * its head is active; keep the firmware's assignment for windows of
++         * an adopted head.
++         */
++        {
++            const NVDispEvoRec *pD = pDevEvo->pDispEvo[0];
++            if (head != NVC37D_WINDOW_SET_CONTROL_OWNER_NONE &&
++                pD->adoptHeadsMask != 0 && win < 32 &&
++                pD->nbsdFwWinOwner[win] != head) {
++                NBSD_TRACE("window %u: keeping firmware owner 0x%x (not head %u)",
++                           win, pD->nbsdFwWinOwner[win], head);
++                head = pD->nbsdFwWinOwner[win];
++                if (head == NVC37D_WINDOW_SET_CONTROL_OWNER_NONE) {
++                    /* No head: its updates never latch; don't interlock. */
++                    NBSD_TRACE("window %u: unowned, no core interlock", win);
++                    nvDisableCoreInterlockUpdateState(pDevEvo, updateState,
++                                                      pDevEvo->window[win]);
++                }
++            }
++        }
+         nvDmaSetStartEvoMethod(pChannel, NVC37D_WINDOW_SET_CONTROL(win), 1);
+         nvDmaSetEvoMethodData(pChannel, DRF_NUM(C37D, _WINDOW_SET_CONTROL, _OWNER, head));
+     }
+@@ -1288,6 +1309,15 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+         for (win = 0; win < pDevEvo->numWindows; win++) {
+             NvU32 data = nvDmaLoadPioMethod(pCoreDma, NVC37D_WINDOW_SET_CONTROL(win));
+             NvU32 head = GetWindowOwnerHead(pDevEvo, win);
++            /* NextBSD (E93) adopt experiment: compare against what was written. */
++            {
++                const NVDispEvoRec *pD = pDevEvo->pDispEvo[0];
++                if (head != NVC37D_WINDOW_SET_CONTROL_OWNER_NONE &&
++                    pD->adoptHeadsMask != 0 && win < 32 &&
++                    pD->nbsdFwWinOwner[win] != head) {
++                    head = pD->nbsdFwWinOwner[win];
++                }
++            }
+ 
+             if (DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER, data) != head) {
+                 pModesetUpdateState->windowMappingChanged = TRUE;
+@@ -1299,6 +1329,26 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+                 nvPopEvoSubDevMask(pDevEvo);
+             }
+         }
++
++        /*
++         * NextBSD (E93) adopt experiment: with the flips decoupled from the
++         * core update, a window of the adopted (still active) head must not
++         * be interlocked with it either, or the core update waits for a
++         * window update that is only sent after it completes.
++         */
++        if (pModesetUpdateState->windowMappingChanged) {
++            const NVDispEvoRec *pD = pDevEvo->pDispEvo[0];
++            for (win = 0; win < pDevEvo->numWindows; win++) {
++                NvU32 h = pDevEvo->headForWindow[win];
++                if (h != NV_INVALID_HEAD && (pD->adoptHeadsMask & NVBIT(h))) {
++                    NBSD_TRACE("window %u: no core interlock (adopted head %u)", win, h);
++                    nvPushEvoSubDevMask(pDevEvo, NVBIT(sd));
++                    nvDisableCoreInterlockUpdateState(pDevEvo, updateState,
++                                                      pDevEvo->window[win]);
++                    nvPopEvoSubDevMask(pDevEvo);
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -2686,6 +2736,10 @@ static void UpdateCoreC3(NVEvoChannelPtr pChannel,
+         }
+     }
+ 
++    if (nbsdFilterActive) {
++        NBSD_TRACE("core update: interlock 0x%x window interlock 0x%x update 0x%x",
++                   interlockFlags, windowInterlockFlags, update);
++    }
+     nvDmaSetStartEvoMethod(pChannel, NVC37D_SET_INTERLOCK_FLAGS, 1);
+     nvDmaSetEvoMethodData(pChannel, interlockFlags);
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index 4218013..56d8c75 100644
+--- a/nvidia-modeset/src/nvkms-modeset.c
++++ b/nvidia-modeset/src/nvkms-modeset.c
+@@ -101,6 +101,8 @@
+ #include "nvkms-modeset-workarea.h"
+ #include "nvkms-attributes.h"
+ #include "nvkms-headsurface-config.h"
++#include <ctrl/ctrlc370/ctrlc370verif.h>
++#include "nvkms-rmapi.h"
+ 
+ static NvBool
+ AssignProposedHdmiFrlConfig(
+@@ -703,6 +705,20 @@ static NvU32 GetFreeHeads(const NVDevEvoRec *pDevEvo,
+ {
+     NvU32 foundHead = NV_INVALID_HEAD;
+ 
++    /* NextBSD (E93) experiment: keep the firmware's head for its connector. */
++    if (pDpyEvo != NULL) {
++        const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
++        NvU32 head;
++
++        FOR_EACH_INDEX_IN_MASK(32, head, pDispEvo->bootHeadsMask) {
++            if (pDispEvo->headState[head].pConnectorEvo ==
++                    pDpyEvo->pConnectorEvo &&
++                HeadIsFree(pDevEvo, apiHead, freeHwHeadsMask, head)) {
++                return head;
++            }
++        } FOR_EACH_INDEX_IN_MASK_END;
++    }
++
+     for (NvS32 head = (pDevEvo->numHeads - 1); head >= 0; head--) {
+         if (HeadIsFree(pDevEvo, apiHead, freeHwHeadsMask, head)) {
+             if ((foundHead == NV_INVALID_HEAD) ||
+@@ -2575,8 +2591,13 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
+ {
+     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+     const NvU32 sd = pDispEvo->displayOwner;
++
+     NVDispHeadStateEvoPtr pHeadState = &pDispEvo->headState[head];
+ 
++    if (pDispEvo->adoptHeadsMask & NVBIT(head)) {
++        NBSD_TRACE("head %u: adopted, no shutdown", head);
++    } else {
++    NBSD_TRACE("head %u shutdown", head);
+     nvHdmiDpEnableDisableAudio(pDispEvo, head, FALSE /* enable */);
+ 
+     nvEvoDetachConnector(pHeadState->pConnectorEvo, head,
+@@ -2584,6 +2605,7 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
+ 
+     nvEvoDisableHwYUV420Packer(pDispEvo, head,
+         &pWorkArea->modesetUpdateState.updateState);
++    }
+ 
+     pHeadState->pConnectorEvo = NULL;
+ 
+@@ -2834,7 +2856,12 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
+         nvEvoDpyColorToPixelDepth(&pProposedApiHead->attributes.color);
+     pHeadState->audio = pProposedHead->audio;
+ 
+-    nvEvoSetTimings(pDispEvo, head, updateState);
++    const NvBool adopt = (pDispEvo->adoptHeadsMask & NVBIT(head)) != 0;
++    if (adopt) {
++        NBSD_TRACE("head %u: adopted; no timings, OR or attach writes", head);
++    } else {
++        nvEvoSetTimings(pDispEvo, head, updateState);
++    }
+ 
+     pHeadState->multiTileConfig = pProposedHead->multiTileConfig;
+     if (pDispEvo->pDevEvo->hal->SetMultiTileConfig != NULL) {
+@@ -2853,6 +2880,7 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
+                       &pProposedApiHead->attributes.dithering,
+                       updateState);
+ 
++    if (!adopt)
+     nvEvoHeadSetControlOR(pDispEvo,
+                           head,
+                           &pProposedApiHead->attributes.color,
+@@ -2864,11 +2892,24 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
+                                                  &pProposedApiHead->attributes.color,
+                                                  updateState);
+ 
++    if (!adopt) {
+     nvEvoAttachConnector(pProposedHead->pConnectorEvo,
+                          head,
+                          isPrimaryHead,
+                          pProposedHead->pDpLibModesetState,
+                          pModesetUpdateState);
++    } else {
++        /* Software state only: the OR is already driven by this head. */
++        NVDevEvoPtr pDevA = pDispEvo->pDevEvo;
++        pProposedHead->pConnectorEvo->or.ownerHeadMask[
++            pProposedHead->pConnectorEvo->or.primary] |= NVBIT(head);
++        (void)pDevA; /* exp5: no HEAD_SET_DISPLAY_ID write */
++        pModesetUpdateState->connectorIds =
++            nvAddDpyIdToDpyIdList(pProposedHead->pConnectorEvo->displayId,
++                                  pModesetUpdateState->connectorIds);
++        pModesetUpdateState->pDpLibModesetState[head] =
++            pProposedHead->pDpLibModesetState;
++    }
+ 
+     nvSetViewPortsEvo(pDispEvo, head, updateState);
+ 
+@@ -3274,6 +3315,7 @@ KickoffProposedModeSetHwState(
+             &pModesetUpdateState->updateState);
+     }
+ 
++    NBSD_TRACE("kickoff: decouple %d", decoupleFlipUpdates);
+     /* Submit UPDATE method and kick off. */
+     KickoffModesetUpdateState(pDispEvo,
+                               pModesetUpdateState);
+@@ -3292,8 +3334,10 @@ KickoffProposedModeSetHwState(
+                              TRUE /* releaseElv */);
+     }
+ 
++    NBSD_TRACE("kickoff: core update done");
+     nvRemoveUnusedHdmiDpAudioDevice(pDispEvo);
+ 
++    NBSD_TRACE("kickoff: flips done");
+     {
+         NVEvoUpdateState updateState = { };
+ 
+@@ -3437,11 +3481,13 @@ ApplyProposedModeSetHwStateOneDisp(
+                      "Unexpectedly failed to lock to max DRAM pre-modeset!");
+     }
+ 
++    NBSD_TRACE("disp apply: before incompatible shutdown");
+     KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+         pDispEvo,
+         pProposedDisp,
+         pWorkArea);
+ 
++    NBSD_TRACE("disp apply: before kickoff");
+     KickoffProposedModeSetHwState(
+         pDispEvo,
+         pProposed,
+@@ -3457,6 +3503,7 @@ ApplyProposedModeSetHwStateOneDisp(
+      * bandwidth that's required for the new mode. This only needs to be done
+      * for Orin SOC display.
+      */
++    NBSD_TRACE("disp apply: before post bandwidth");
+     AllocatePostModesetDispBandwidth(pDispEvo, pWorkArea);
+ 
+     /*
+@@ -3981,6 +4028,10 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+ 
+     nvAssert(pOpenDev != NULL);
+ 
++    NBSD_TRACE("setmode: begin commit %d internal %d ownerChanged %d coreInitPending %d",
++               pRequest->commit, pOpenDev == pDevEvo->pNvKmsOpenDev,
++               pDevEvo->modesetOwnerOrSubOwnerChanged,
++               pDevEvo->coreInitMethodsPending);
+     InitializeReply(pDevEvo, pRequest, pReply);
+ 
+     if (!ValidateRequest(pDevEvo, pOpenDev, pRequest, pReply)) {
+@@ -4001,6 +4052,26 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+ 
+     ret = TRUE;
+ 
++    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
++        for (NvU32 ah = 0; ah < pDevEvo->numApiHeads; ah++) {
++            const NVProposedModeSetStateOneApiHead *pPAH =
++                &pProposed->disp[dispIndex].apiHead[ah];
++            if (!pPAH->changed && !nvApiHeadIsActive(pDispEvo, ah) &&
++                nvDpyIdListIsEmpty(pPAH->dpyIdList)) {
++                continue;
++            }
++            NBSD_TRACE("setmode: apiHead %u changed %d curActive %d hw 0x%x "
++                       "new %ux%u pclk %u -> old %ux%u pclk %u",
++                       ah, pPAH->changed, nvApiHeadIsActive(pDispEvo, ah),
++                       pPAH->hwHeadsMask,
++                       pPAH->timings.rasterSize.x, pPAH->timings.rasterSize.y,
++                       pPAH->timings.pixelClock,
++                       pDispEvo->apiHeadState[ah].timings.rasterSize.x,
++                       pDispEvo->apiHeadState[ah].timings.rasterSize.y,
++                       pDispEvo->apiHeadState[ah].timings.pixelClock);
++        }
++    }
++
+     if (!pRequest->commit) {
+         goto done;
+     }
+@@ -4054,12 +4125,59 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+     pDevEvo->coreInitMethodsPending = FALSE;
+ 
+     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
++        /*
++         * NextBSD (E93) adopt experiment: the firmware head is driven again
++         * from the same connector with the same raster and pixel clock.
++         * Leave it lit: no detach, no timing/OR writes.
++         */
++        NvU32 bh;
++        pDispEvo->adoptHeadsMask = 0;
++        FOR_EACH_INDEX_IN_MASK(32, bh, pDispEvo->bootHeadsMask) {
++            const NVHwModeTimingsEvo *t = &pProposed->disp[dispIndex].head[bh].timings;
++            NvU32 want[5];
++            want[0] = (t->rasterSize.y << 16) | t->rasterSize.x;
++            want[1] = (t->rasterSyncEnd.y << 16) | t->rasterSyncEnd.x;
++            want[2] = (t->rasterBlankEnd.y << 16) | t->rasterBlankEnd.x;
++            want[3] = (t->rasterBlankStart.y << 16) | t->rasterBlankStart.x;
++            want[4] = t->pixelClock * 1000;
++            NvBool same = pDispEvo->nbsdFwValid &&
++                pProposed->disp[dispIndex].head[bh].pConnectorEvo != NULL &&
++                pProposed->disp[dispIndex].head[bh].pConnectorEvo ==
++                    pDispEvo->headState[bh].pConnectorEvo;
++            for (int i = 0; i < 5; i++) {
++                if (want[i] != pDispEvo->nbsdFwRaster[bh][i]) same = FALSE;
++            }
++            NBSD_TRACE("head %u: adopt %d (want %08x %08x %08x %08x %u fw %08x %08x %08x %08x %u)",
++                       bh, same, want[0], want[1], want[2], want[3], want[4],
++                       pDispEvo->nbsdFwRaster[bh][0], pDispEvo->nbsdFwRaster[bh][1],
++                       pDispEvo->nbsdFwRaster[bh][2], pDispEvo->nbsdFwRaster[bh][3],
++                       pDispEvo->nbsdFwRaster[bh][4]);
++            if (same) {
++                pDispEvo->adoptHeadsMask |= NVBIT(bh);
++            }
++        } FOR_EACH_INDEX_IN_MASK_END;
++        pDispEvo->bootHeadsMask = 0;
++
++        if (pDispEvo->adoptHeadsMask != 0 && updateCoreFirst) {
++            /*
++             * NextBSD (E93) experiment: kick the core channel's init methods
++             * in an UPDATE of their own, before the adopt UPDATE, and see
++             * whether it completes.
++             */
++            NVEvoUpdateState initUs = { };
++            nvUpdateUpdateState(pDevEvo, &initUs, pDevEvo->core);
++            NBSD_TRACE("adopt: init-only core update: begin");
++            nvEvoUpdateAndKickOff(pDispEvo, TRUE, &initUs, TRUE);
++            NBSD_TRACE("adopt: init-only core update: end");
++        }
++        nbsdFilterActive = (pDispEvo->adoptHeadsMask != 0);
+         ApplyProposedModeSetHwStateOneDisp(pDispEvo,
+                                            pProposed,
+                                            &pProposed->disp[dispIndex],
+                                            pWorkArea,
+                                            updateCoreFirst,
+                                            bypassComposition);
++        nbsdFilterActive = 0;
+     }
+ 
+     nvEnableVrr(pDevEvo);
+@@ -4088,6 +4206,11 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+ 
+     pDevEvo->modesetOwnerOrSubOwnerChanged = FALSE;
+ 
++    /* NextBSD (E93): see NVDevEvoRec::ownerTouchedHw. */
++    if (pOpenDev != pDevEvo->pNvKmsOpenDev) {
++        pDevEvo->ownerTouchedHw = TRUE;
++    }
++
+     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+         /*
+          * In case of successful commit, update current attribute values and
+@@ -4114,6 +4237,8 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+ 
+     /* fall through */
+ done:
++    if (committed) nbsdDumpCoreState(pDevEvo, "after");
++    NBSD_TRACE("setmode: end ret %d committed %d", ret, committed);
+     ClearProposedModeSetHwState(pDevEvo, pProposed, committed);
+ 
+     /* If all heads are shut down, allow GC6. */
+diff --git a/src/nvidia-modeset/src/nvkms-rm.c b/src/nvidia-modeset/src/nvkms-rm.c
+index d2e1081..fb0e0ce 100644
+--- a/nvidia-modeset/src/nvkms-rm.c
++++ b/nvidia-modeset/src/nvkms-rm.c
+@@ -1296,6 +1296,7 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
+ 
+     // Track the assigned head.
+     pConnectorEvo->or.ownerHeadMask[params.index] |= NVBIT(head);
++    pDispEvo->bootHeadsMask |= NVBIT(head);
+ 
+     nvEvoStateStartNoLock(&pDispEvo->pDevEvo->gpus[pDispEvo->displayOwner]);
+ }
+diff --git a/src/nvidia-modeset/src/nvkms.c b/src/nvidia-modeset/src/nvkms.c
+index 865fbf0..e1129ca 100644
+--- a/nvidia-modeset/src/nvkms.c
++++ b/nvidia-modeset/src/nvkms.c
+@@ -958,6 +958,7 @@ static NvBool GrabModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
+ 
+     pDevEvo->modesetOwner = pOpenDev;
+     pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
++    pDevEvo->ownerTouchedHw = FALSE;
+ 
+     AssignFullNvKmsPermissions(pOpenDev);
+     return TRUE;
+@@ -1128,7 +1129,17 @@ static NvBool ReleaseModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
+     pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
+     pDevEvo->handleConsoleHotplugs = TRUE;
+ 
+-    RestoreConsole(pDevEvo);
++    /*
++     * NextBSD (E93, nextbsd/nextbsd#1071): if the owner never committed
++     * anything, the screen still shows what it showed before the grab
++     * (the firmware's boot display, or NVKMS's own console). Restoring the
++     * console would be a full modeset of a display that needs none.
++     */
++    if (pDevEvo->ownerTouchedHw) {
++        RestoreConsole(pDevEvo);
++    } else {
++        NBSD_TRACE("release ownership: owner committed nothing; no console restore");
++    }
+     RevokePermissionsInternal(NVBIT(NV_KMS_PERMISSIONS_TYPE_FLIPPING) |
+                               NVBIT(NV_KMS_PERMISSIONS_TYPE_MODESET) |
+                               NVBIT(NV_KMS_PERMISSIONS_TYPE_SUB_OWNER),
+@@ -1381,6 +1392,8 @@ static NvBool AllocDevice(struct NvKmsPerOpen *pOpen,
+     pDevEvo = nvFindDevEvoByDeviceId(pParams->request.deviceId);
+ 
+     if (pDevEvo == NULL) {
++
++        NBSD_TRACE("alloc device: begin");
+         pDevEvo = nvAllocDevEvo(&pParams->request, &pParams->reply.status);
+         if (pDevEvo == NULL) {
+             return FALSE;
+@@ -2674,10 +2687,17 @@ static NvBool Flip(struct NvKmsPerOpen *pOpen,
+         return FALSE;
+     }
+ 
+-    return nvHsIoctlFlip(pDevEvo, pOpenDev,
+-                         pFlipHead, numFlipHeads,
+-                         pRequest->commit,
+-                         &pParams->reply);
++    {
++        NvBool ret = nvHsIoctlFlip(pDevEvo, pOpenDev,
++                                   pFlipHead, numFlipHeads,
++                                   pRequest->commit,
++                                   &pParams->reply);
++        /* NextBSD (E93): see NVDevEvoRec::ownerTouchedHw. */
++        if (ret && pRequest->commit && numFlipHeads != 0) {
++            pDevEvo->ownerTouchedHw = TRUE;
++        }
++        return ret;
++    }
+ }
+ 
+ 
+@@ -6336,6 +6356,8 @@ static void ConsoleRestoreTimerFired(void *dataPtr, NvU32 dataU32)
+ {
+     NVDevEvoPtr pDevEvo = dataPtr;
+ 
++    NBSD_TRACE("console restore timer fired");
++
+     if (pDevEvo->modesetOwner == NULL && pDevEvo->handleConsoleHotplugs) {
+         pDevEvo->skipConsoleRestore = FALSE;
+         nvEvoRestoreConsole(pDevEvo, TRUE /* allowMST */);
+@@ -6417,6 +6439,8 @@ static void SendDpyEventEvo(const NVDpyEvoRec *pDpyEvo,
+         NVDevEvoPtr pDevEvo = pDpyEvo->pDispEvo->pDevEvo;
+ 
+         if (pDevEvo->modesetOwner == NULL && pDevEvo->handleConsoleHotplugs) {
++
++            NBSD_TRACE("dpy changed: console restore timer armed");
+             nvkms_free_timer(pDevEvo->consoleRestoreTimer);
+             pDevEvo->consoleRestoreTimer =
+                 nvkms_alloc_timer(ConsoleRestoreTimerFired, pDevEvo, 0, 500);
