@@ -66,6 +66,19 @@ already deletes, and every other gate takes the same branch at 1501000 and 27000
 
 `patches/freebsd-ports/` holds the FreeBSD port's driver patches, pinned to one ports commit (see its README).
 
+## NVKMS from source, and NextBSD patches
+
+`nv-modeset-kernel.o`, NVKMS's core, is built from NVIDIA's open source (`open-gpu-kernel-modules` at the driver's own
+tag, `src/nvidia-modeset`) instead of the prebuilt object in the FreeBSD tarball, so NextBSD can patch it
+(nextbsd/nextbsd#1071). At the same tag it is the code the prebuilt object comes from and speaks the same RM API to
+`nvidia.ko`, whose `nv-kernel.o` stays prebuilt. The build fails if the tag's `version.mk` isn't the driver version,
+or if the built object's exports or imports differ from the prebuilt one's (apart from the compiler's `memcpy`-style
+helpers).
+
+- `patches/nvkms/`: patches to NVKMS, applied `-p1` at the open tree's root.
+- `patches/nextbsd/`: patches to the FreeBSD driver sources (nvidia-drm), applied `-p1` from the tarball's root after
+  the port's patches and `tools/nvidia-portpatch.sh`.
+
 ## Userland bundle and Mesa
 
 `NVIDIA595.bundle` does not carry `libgbm.so.1`. NextBSD-mesa provides it in `/usr/X11/lib`, and nextbsd-pkg lists
